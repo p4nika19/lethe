@@ -1,0 +1,32 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="icons/lethe.svg">lethe.svg</file>
+        <file alias="i18n/lethe_ru.qm">i18n/lethe_ru.qm</file>
+        <file alias="qml/Main.qml">../qml/Main.qml</file>
+        <file alias="qml/Theme/qmldir">../qml/Theme/qmldir</file>
+        <file alias="qml/Theme/LetheTheme.qml">../qml/Theme/LetheTheme.qml</file>
+        <file alias="qml/Controls/LetheIcon.qml">../qml/Controls/LetheIcon.qml</file>
+        <file alias="qml/Controls/LetheButton.qml">../qml/Controls/LetheButton.qml</file>
+        <file alias="qml/Controls/LetheToggle.qml">../qml/Controls/LetheToggle.qml</file>
+        <file alias="qml/Controls/LetheField.qml">../qml/Controls/LetheField.qml</file>
+        <file alias="qml/Controls/LetheBadge.qml">../qml/Controls/LetheBadge.qml</file>
+        <file alias="qml/Controls/LetheSegmented.qml">../qml/Controls/LetheSegmented.qml</file>
+        <file alias="qml/Controls/LethePanel.qml">../qml/Controls/LethePanel.qml</file>
+        <file alias="qml/Controls/LetheToast.qml">../qml/Controls/LetheToast.qml</file>
+        <file alias="qml/Components/Sidebar.qml">../qml/Components/Sidebar.qml</file>
+        <file alias="qml/Components/ThroughputGraph.qml">../qml/Components/ThroughputGraph.qml</file>
+        <file alias="qml/Components/PacketAnatomyBar.qml">../qml/Components/PacketAnatomyBar.qml</file>
+        <file alias="qml/Components/ImportModal.qml">../qml/Components/ImportModal.qml</file>
+        <file alias="qml/Components/ExportQrModal.qml">../qml/Components/ExportQrModal.qml</file>
+        <file alias="qml/Components/KeyWorkbenchModal.qml">../qml/Components/KeyWorkbenchModal.qml</file>
+        <file alias="qml/Components/ProcessPickerModal.qml">../qml/Components/ProcessPickerModal.qml</file>
+        <file alias="qml/Components/VaultUnlockOverlay.qml">../qml/Components/VaultUnlockOverlay.qml</file>
+        <file alias="qml/Pages/OverviewPage.qml">../qml/Pages/OverviewPage.qml</file>
+        <file alias="qml/Pages/TunnelsPage.qml">../qml/Pages/TunnelsPage.qml</file>
+        <file alias="qml/Pages/ObfuscationLabPage.qml">../qml/Pages/ObfuscationLabPage.qml</file>
+        <file alias="qml/Pages/SplitTunnelPage.qml">../qml/Pages/SplitTunnelPage.qml</file>
+        <file alias="qml/Pages/DiagnosticsPage.qml">../qml/Pages/DiagnosticsPage.qml</file>
+        <file alias="qml/Pages/LogsPage.qml">../qml/Pages/LogsPage.qml</file>
+        <file alias="qml/Pages/SettingsPage.qml">../qml/Pages/SettingsPage.qml</file>
+    </qresource>
+</RCC>

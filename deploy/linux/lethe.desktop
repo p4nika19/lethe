@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Lethe
+GenericName=AmneziaWG VPN Client
+GenericName[ru]=VPN-клиент AmneziaWG
+Comment=Modern AmneziaWG 1.0–3.1 VPN client with split tunneling and DPI obfuscation lab
+Comment[ru]=Современный VPN-клиент AmneziaWG 1.0–3.1 с раздельным туннелированием и лабораторией обфускации
+Exec=/usr/local/bin/lethe
+Icon=lethe
+Terminal=false
+Categories=Network;Security;Qt;
+Keywords=vpn;wireguard;amneziawg;tunnel;obfuscation;split;
+StartupWMClass=lethe

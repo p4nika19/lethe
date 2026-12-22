@@ -1,0 +1,201 @@
+#include "common/crypto/keys.h"
+
+#include <sodium.h>
+
+#include <array>
+#include <mutex>
+
+namespace lethe::crypto {
+
+using namespace Qt::StringLiterals;
+
+namespace {
+
+constexpr qsizetype kKeyBytes = 32;
+
+} // namespace
+
+bool ensureInitialized() {
+    static std::once_flag flag;
+    static bool ok = false;
+    std::call_once(flag, []() { ok = (sodium_init() >= 0); });
+    return ok;
+}
+
+std::expected<KeyPair, QString> generateKeyPair() {
+    if (!ensureInitialized()) {
+        return std::unexpected(u"libsodium initialization failed"_s);
+    }
+
+    std::array<unsigned char, kKeyBytes> priv{};
+    std::array<unsigned char, kKeyBytes> pub{};
+
+    randombytes_buf(priv.data(), priv.size());
+    priv[0] &= 248U;
+    priv[31] &= 127U;
+    priv[31] |= 64U;
+
+    if (crypto_scalarmult_curve25519_base(pub.data(), priv.data()) != 0) {
+        sodium_memzero(priv.data(), priv.size());
+        return std::unexpected(u"Curve25519 scalar multiplication failed"_s);
+    }
+
+    KeyPair pair;
+    pair.privateKeyB64 = QString::fromLatin1(
+        QByteArray(reinterpret_cast<const char*>(priv.data()), kKeyBytes).toBase64());
+    pair.publicKeyB64 = QString::fromLatin1(
+        QByteArray(reinterpret_cast<const char*>(pub.data()), kKeyBytes).toBase64());
+
+    sodium_memzero(priv.data(), priv.size());
+    sodium_memzero(pub.data(), pub.size());
+    return pair;
+}
+
+std::expected<QString, QString> derivePublicKey(QStringView privateKeyB64) {
+    if (!ensureInitialized()) {
+        return std::unexpected(u"libsodium initialization failed"_s);
+    }
+
+    auto decoded = decodeBase64Key(privateKeyB64);
+    if (!decoded) {
+        return std::unexpected(decoded.error());
+    }
+
+    std::array<unsigned char, kKeyBytes> pub{};
+    const auto rc = crypto_scalarmult_curve25519_base(
+        pub.data(), reinterpret_cast<const unsigned char*>(decoded->constData()));
+    secureWipe(*decoded);
+
+    if (rc != 0) {
+        return std::unexpected(u"Failed to derive Curve25519 public key"_s);
+    }
+
+    QString result = QString::fromLatin1(
+        QByteArray(reinterpret_cast<const char*>(pub.data()), kKeyBytes).toBase64());
+    sodium_memzero(pub.data(), pub.size());
+    return result;
+}
+
+std::expected<QString, QString> generateRandomKey32B64() {
+    if (!ensureInitialized()) {
+        return std::unexpected(u"libsodium initialization failed"_s);
+    }
+    std::array<unsigned char, kKeyBytes> raw{};
+    randombytes_buf(raw.data(), raw.size());
+    QString b64 = QString::fromLatin1(
+        QByteArray(reinterpret_cast<const char*>(raw.data()), kKeyBytes).toBase64());
+    sodium_memzero(raw.data(), raw.size());
+    return b64;
+}
+
+std::expected<QByteArray, QString> decodeBase64Key(QStringView keyB64) {
+    const QString trimmed = keyB64.trimmed().toString();
+    if (trimmed.size() != 44 || !trimmed.endsWith(u'=')) {
+        return std::unexpected(u"Key must be 44-character standard Base64"_s);
+    }
+    const auto decoded = QByteArray::fromBase64Encoding(
+        trimmed.toLatin1(), QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+    if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok
+        || decoded.decoded.size() != kKeyBytes) {
+        return std::unexpected(u"Invalid 32-byte Base64 key encoding"_s);
+    }
+    return decoded.decoded;
+}
+
+bool isValidBase64Key(QStringView keyB64) {
+    auto res = decodeBase64Key(keyB64);
+    if (res) {
+        secureWipe(*res);
+        return true;
+    }
+    return false;
+}
+
+std::expected<QString, QString> keyBase64ToHex(QStringView keyB64) {
+    auto raw = decodeBase64Key(keyB64);
+    if (!raw) {
+        return std::unexpected(raw.error());
+    }
+    QString hex = QString::fromLatin1(raw->toHex());
+    secureWipe(*raw);
+    return hex;
+}
+
+std::expected<QString, QString> keyHexToBase64(QStringView keyHex) {
+    const QString trimmed = keyHex.trimmed().toString();
+    if (trimmed.size() != 64) {
+        return std::unexpected(u"Hex key must be exactly 64 characters"_s);
+    }
+    for (const QChar ch : trimmed) {
+        const auto u = ch.unicode();
+        const bool isHex = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
+        if (!isHex) {
+            return std::unexpected(u"Invalid hexadecimal character in key"_s);
+        }
+    }
+    QByteArray raw = QByteArray::fromHex(trimmed.toLatin1());
+    if (raw.size() != kKeyBytes) {
+        secureWipe(raw);
+        return std::unexpected(u"Decoded hex key is not 32 bytes"_s);
+    }
+    QString b64 = QString::fromLatin1(raw.toBase64());
+    secureWipe(raw);
+    return b64;
+}
+
+QString keyFingerprint(QStringView keyB64) {
+    if (!ensureInitialized()) {
+        return u"—"_s;
+    }
+    auto raw = decodeBase64Key(keyB64);
+    if (!raw) {
+        return u"—"_s;
+    }
+    std::array<unsigned char, crypto_generichash_BYTES_MIN> hash{};
+    if (crypto_generichash(hash.data(), hash.size(),
+                           reinterpret_cast<const unsigned char*>(raw->constData()),
+                           static_cast<unsigned long long>(raw->size()), nullptr, 0) != 0) {
+        secureWipe(*raw);
+        return u"—"_s;
+    }
+    secureWipe(*raw);
+
+    QString out;
+    out.reserve(23);
+    for (size_t i = 0; i < 8; ++i) {
+        if (i > 0) {
+            out += u':';
+        }
+        out += QString::number(hash[i], 16).rightJustified(2, u'0').toUpper();
+    }
+    return out;
+}
+
+uint32_t randomUniform(uint32_t upperBound) {
+    ensureInitialized();
+    if (upperBound <= 1) {
+        return 0;
+    }
+    return randombytes_uniform(upperBound);
+}
+
+uint32_t randomRange(uint32_t minVal, uint32_t maxVal) {
+    if (minVal >= maxVal) {
+        return minVal;
+    }
+    const uint64_t span = static_cast<uint64_t>(maxVal) - static_cast<uint64_t>(minVal) + 1ULL;
+    if (span > 0xFFFFFFFFULL) {
+        ensureInitialized();
+        return randombytes_random();
+    }
+    return minVal + randomUniform(static_cast<uint32_t>(span));
+}
+
+void secureWipe(QByteArray& data) {
+    if (!data.isEmpty()) {
+        sodium_memzero(data.data(), static_cast<size_t>(data.size()));
+    }
+    data.clear();
+}
+
+} // namespace lethe::crypto

@@ -1,0 +1,29 @@
+# xmake build artifacts & cache
+build/
+.xmake/
+
+# Compiled binaries & libraries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.exe
+
+# Qt / IDE / editor files
+*.user
+*.autosave
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+.clangd/
+
+# User secrets, vaults, configs, and logs (never commit)
+*.lthv
+*.conf
+*.log
+*.sock
+*.bak
+.env
