@@ -133,6 +133,29 @@ TEST(AwgProtocol, SmartRandomizerAlwaysProducesValidCollisionFreeConfigs) {
     }
 }
 
+TEST(AwgProtocol, RejectsMultiPeerConfAndControlCharacters) {
+    TunnelConfig orig = makeBaseValidConfig();
+    const QString singleConf = serializeWgConf(orig);
+    const QString multiPeerConf = singleConf
+        + u"\n[Peer]\nPublicKey = %1\nEndpoint = 198.51.100.2:51820\nAllowedIPs = 10.0.0.0/8\n"_s
+              .arg(orig.peer.publicKey);
+    EXPECT_FALSE(parseWgConf(multiPeerConf).has_value());
+
+    // Control characters rejected in ranges, CPS, and config validation
+    EXPECT_FALSE(RangeValue::parse(u"100\n200"_s).has_value());
+    EXPECT_FALSE(inspectCpsSignature(u"<r 8>\nfwmark=0"_s).valid);
+    TunnelConfig injected = makeBaseValidConfig();
+    injected.iface.obfuscation.h1 = u"10000\nfwmark=0"_s;
+    EXPECT_FALSE(injected.validate().valid);
+
+    // Explicitly disabled boolean options must not trigger AWG version detection
+    TunnelConfig vanilla = makeBaseValidConfig();
+    vanilla.iface.obfuscation.randomTrailers = u"off"_s;
+    vanilla.iface.obfuscation.disableCookies = u"off"_s;
+    EXPECT_FALSE(vanilla.iface.obfuscation.hasAnyAwgParams());
+    EXPECT_EQ(vanilla.detectVersion(), ProtocolVersion::WireGuard);
+}
+
 TEST(Logging, RedactsKeysAndVpnUris) {
     auto kp = lethe::crypto::generateKeyPair();
     const QString msg = u"PrivateKey = %1 vpn://abcDEF_12345-xyz key=%2"_s

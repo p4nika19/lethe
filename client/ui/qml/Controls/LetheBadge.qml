@@ -11,6 +11,7 @@ Rectangle {
     implicitHeight: 22
     radius: LetheTheme.radiusSm
     border.width: 1
+    clip: true
 
     color: {
         if (tone === "ok") return LetheTheme.signalOkBg

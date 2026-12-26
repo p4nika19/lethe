@@ -4,7 +4,9 @@
 
 #include <QApplication>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
+#include <QtAlgorithms>
 
 namespace lethe {
 namespace app {
@@ -33,8 +35,22 @@ TrayController::TrayController(ui::AppController* controller, QWindow* mainWindo
     }
 }
 
-void TrayController::tryInitTray() {
+TrayController::~TrayController() {
+    m_initRetryTimer.stop();
     if (m_tray) {
+        m_tray->hide();
+        m_tray->setContextMenu(nullptr);
+    }
+    m_tray.reset();
+    if (m_menu) {
+        qDeleteAll(m_menu->findChildren<QMenu*>(Qt::FindDirectChildrenOnly));
+        m_menu->clear();
+    }
+    m_menu.reset();
+}
+
+void TrayController::tryInitTray() {
+    if (m_tray || !m_controller) {
         m_initRetryTimer.stop();
         return;
     }
@@ -49,13 +65,14 @@ void TrayController::tryInitTray() {
 
     m_initRetryTimer.stop();
     m_menu = std::make_unique<QMenu>();
-    m_tray = std::make_unique<QSystemTrayIcon>(this);
+    m_tray = std::make_unique<QSystemTrayIcon>();
     m_tray->setContextMenu(m_menu.get());
     m_tray->setToolTip(u"Lethe — AmneziaWG"_s);
 
     connect(m_tray.get(), &QSystemTrayIcon::activated, this, &TrayController::onActivated);
     connect(m_controller, &ui::AppController::telemetryChanged, this, &TrayController::onTelemetryChanged);
-    connect(m_controller, &ui::AppController::languageChanged, this, [this]() {
+    connect(m_controller, &ui::AppController::vaultStateChanged, this, &TrayController::rebuildMenu);
+    connect(m_controller, &ui::AppController::languageChanged, this, [this] {
         m_lastIconState = -99;
         m_lastTooltip.clear();
         m_lastMenuState = -99;
@@ -69,9 +86,7 @@ void TrayController::tryInitTray() {
     rebuildMenu();
     m_tray->show();
 
-    if (m_controller) {
-        m_controller->setTrayAvailable(true);
-    }
+    m_controller->setTrayAvailable(true);
     emit availabilityChanged(true);
 }
 
@@ -108,13 +123,23 @@ QIcon TrayController::renderStatusIcon(int state) {
         break;
     }
 
-    p.setPen(QPen(ringColor, 5.5));
+    p.setPen(QPen(ringColor, 4.0));
     p.setBrush(QColor(0x16, 0x17, 0x1A));
-    p.drawRoundedRect(QRectF(7, 7, 50, 50), 13, 13);
+    p.drawRoundedRect(QRectF(4.0, 4.0, 56.0, 56.0), 13.0, 13.0);
+
+    // Unified Lethe "L" mark matching deploy/linux/lethe.svg (128x128 scaled 0.5x to 64x64)
+    QPainterPath lMark;
+    lMark.moveTo(20.0, 17.0);
+    lMark.lineTo(20.0, 46.0);
+    lMark.lineTo(44.0, 46.0);
+    QPen lPen(QColor(0xEA, 0xEC, 0xEF), 5.5, Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin);
+    p.setPen(lPen);
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(lMark);
 
     p.setPen(Qt::NoPen);
     p.setBrush(dotColor);
-    p.drawEllipse(QPointF(32, 32), 11, 11);
+    p.drawEllipse(QPointF(42.0, 23.0), 5.5, 5.5);
 
     return QIcon(pm);
 }
@@ -131,10 +156,12 @@ void TrayController::onTelemetryChanged() {
     const int st = m_controller->connectionState();
     const bool conn = m_controller->isConnected();
     const bool busy = m_controller->isBusy();
+    const bool locked = m_controller->vaultLocked();
     const QString activeId = m_controller->activeProfileId();
     const QString activeName = m_controller->activeProfileName();
 
     if (st != m_lastMenuState || conn != m_lastMenuConnected || busy != m_lastMenuBusy
+        || locked != m_lastMenuVaultLocked
         || activeId != m_lastMenuProfileId || activeName != m_lastMenuProfileName) {
         rebuildMenu();
     }
@@ -166,9 +193,11 @@ void TrayController::rebuildMenu() {
     m_lastMenuState = m_controller->connectionState();
     m_lastMenuConnected = m_controller->isConnected();
     m_lastMenuBusy = m_controller->isBusy();
+    m_lastMenuVaultLocked = m_controller->vaultLocked();
     m_lastMenuProfileId = m_controller->activeProfileId();
     m_lastMenuProfileName = m_controller->activeProfileName();
 
+    qDeleteAll(m_menu->findChildren<QMenu*>(Qt::FindDirectChildrenOnly));
     m_menu->clear();
 
     QAction* statusAct = m_menu->addAction(
@@ -179,12 +208,17 @@ void TrayController::rebuildMenu() {
 
     m_menu->addSeparator();
 
-    QAction* toggleAct = m_menu->addAction(
-        m_lastMenuConnected || m_lastMenuBusy ? tr("Disconnect") : tr("Connect"));
-    connect(toggleAct, &QAction::triggered, m_controller, &ui::AppController::toggleConnection);
+    if (m_lastMenuVaultLocked) {
+        QAction* unlockAct = m_menu->addAction(tr("Unlock Vault"));
+        connect(unlockAct, &QAction::triggered, this, &TrayController::showAndRaiseWindow);
+    } else {
+        QAction* toggleAct = m_menu->addAction(
+            m_lastMenuConnected || m_lastMenuBusy ? tr("Disconnect") : tr("Connect"));
+        connect(toggleAct, &QAction::triggered, m_controller, &ui::AppController::toggleConnection);
+    }
 
     const auto& profiles = m_controller->profileManager()->profiles();
-    if (!profiles.isEmpty()) {
+    if (!m_lastMenuVaultLocked && !profiles.isEmpty()) {
         QMenu* sub = m_menu->addMenu(tr("Switch Tunnel"));
         for (const auto& p : profiles) {
             QAction* act = sub->addAction(u"%1  [%2]"_s.arg(
@@ -192,7 +226,7 @@ void TrayController::rebuildMenu() {
             act->setCheckable(true);
             act->setChecked(p.id == m_lastMenuProfileId && m_lastMenuConnected);
             const QString id = p.id;
-            connect(act, &QAction::triggered, this, [this, id]() {
+            connect(act, &QAction::triggered, this, [this, id] {
                 m_controller->connectProfile(id);
             });
         }
@@ -202,7 +236,7 @@ void TrayController::rebuildMenu() {
 
     const bool winVisible = m_window && m_window->isVisible();
     QAction* showAct = m_menu->addAction(winVisible ? tr("Hide Lethe") : tr("Show Lethe"));
-    connect(showAct, &QAction::triggered, this, [this]() {
+    connect(showAct, &QAction::triggered, this, [this] {
         if (m_window && m_window->isVisible()) {
             m_window->hide();
         } else {
@@ -247,7 +281,11 @@ void TrayController::onActivated(QSystemTrayIcon::ActivationReason reason) {
     if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
         toggleWindowVisibility();
     } else if (reason == QSystemTrayIcon::MiddleClick && m_controller) {
-        m_controller->toggleConnection();
+        if (m_controller->vaultLocked()) {
+            showAndRaiseWindow();
+        } else {
+            m_controller->toggleConnection();
+        }
     }
 }
 

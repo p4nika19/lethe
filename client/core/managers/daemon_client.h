@@ -10,6 +10,7 @@
 
 #include <expected>
 #include <functional>
+#include <memory>
 
 namespace lethe::core {
 
@@ -23,8 +24,10 @@ public:
     ~DaemonClient() override;
 
     bool connectToSocket(const QString& socketPath, int timeoutMs = 1500);
+    bool trySwitchSocket(const QString& socketPath, int timeoutMs = 250);
     bool connectAuto(int timeoutMs = 1000);
     void disconnectFromDaemon();
+    void closeSilently();
 
     bool isConnected() const;
     QString connectedSocketPath() const { return m_socketPath; }
@@ -45,7 +48,11 @@ private slots:
     void onDisconnected();
 
 private:
-    QLocalSocket m_socket;
+    void attachSocketSignals();
+
+    static constexpr qsizetype kMaxReadBufferBytes = 4LL * 1024 * 1024;
+
+    std::unique_ptr<QLocalSocket> m_socket;
     QString m_socketPath;
     QByteArray m_readBuffer;
     quint64 m_nextRequestId = 1;

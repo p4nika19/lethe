@@ -1,14 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="$SCRIPT_DIR/build/linux/x86_64/release"
+REPO_URL="${LETHE_REPO_URL:-https://github.com/p4nika19/lethe.git}"
 PREFIX="/usr/local"
 BIN_DIR="$PREFIX/bin"
 DESKTOP_FILE="/usr/share/applications/lethe.desktop"
 ICON_FILE="/usr/share/icons/hicolor/scalable/apps/lethe.svg"
 POLKIT_FILE="/usr/share/polkit-1/actions/org.lethe.vpn.policy"
 SERVICE_FILE="/etc/systemd/system/lethed.service"
+
+REMOTE_MODE=0
+TMP_CLONE_DIR=""
+BASH_SOURCE_PATH="${BASH_SOURCE[0]:-}"
+if [[ -n "$BASH_SOURCE_PATH" && -f "$BASH_SOURCE_PATH" ]]; then
+    CANDIDATE_DIR="$(cd -- "$(dirname -- "$BASH_SOURCE_PATH")" && pwd)"
+    if [[ -f "$CANDIDATE_DIR/xmake.lua" ]]; then
+        SCRIPT_DIR="$CANDIDATE_DIR"
+    else
+        REMOTE_MODE=1
+        SCRIPT_DIR=""
+    fi
+else
+    REMOTE_MODE=1
+    SCRIPT_DIR=""
+fi
+BUILD_DIR="${SCRIPT_DIR:+$SCRIPT_DIR/build/linux/x86_64/release}"
+
+cleanup() {
+    if [[ -n "$TMP_CLONE_DIR" && -d "$TMP_CLONE_DIR" ]]; then
+        rm -rf "$TMP_CLONE_DIR"
+    fi
+}
+trap cleanup EXIT
 
 # Colors (disabled if stdout is not a tty)
 if [[ -t 1 ]]; then
@@ -32,12 +55,43 @@ if [[ $EUID -eq 0 ]]; then
     exit 1
 fi
 
+prompt_read() {
+    local prompt="$1"
+    local varname="$2"
+    local default_val="${3:-}"
+    local value=""
+    if [[ -t 0 ]]; then
+        read -r -p "$prompt" value || value="$default_val"
+    elif [[ -r /dev/tty ]]; then
+        read -r -p "$prompt" value </dev/tty || value="$default_val"
+    else
+        value="$default_val"
+    fi
+    printf -v "$varname" '%s' "$value"
+}
+
 require_sudo() {
     if ! command -v sudo >/dev/null 2>&1; then
         err "Утилита sudo не найдена."
         exit 1
     fi
     sudo -v
+}
+
+ensure_source_tree() {
+    if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/xmake.lua" ]]; then
+        BUILD_DIR="$SCRIPT_DIR/build/linux/x86_64/release"
+        return 0
+    fi
+    if ! command -v git >/dev/null 2>&1; then
+        err "Утилита git не найдена — установите git для загрузки исходников Lethe."
+        exit 1
+    fi
+    TMP_CLONE_DIR="$(mktemp -d -t lethe-install.XXXXXX)"
+    info "Клонирование репозитория $REPO_URL..."
+    git clone --depth 1 "$REPO_URL" "$TMP_CLONE_DIR"
+    SCRIPT_DIR="$TMP_CLONE_DIR"
+    BUILD_DIR="$SCRIPT_DIR/build/linux/x86_64/release"
 }
 
 compile_translations_if_needed() {
@@ -59,19 +113,37 @@ compile_translations_if_needed() {
 
 build_project() {
     local force_rebuild="${1:-0}"
-    if [[ "$force_rebuild" == "0" && -x "$BUILD_DIR/lethe" && -x "$BUILD_DIR/lethed" && -x "$BUILD_DIR/lethe-ctl" ]]; then
-        info "Найдена готовая release-сборка в $BUILD_DIR"
+    ensure_source_tree
+    local needs_build="$force_rebuild"
+    if [[ "$needs_build" == "0" ]]; then
+        if [[ ! -x "$BUILD_DIR/lethe" || ! -x "$BUILD_DIR/lethed" || ! -x "$BUILD_DIR/lethe-ctl" ]]; then
+            needs_build="1"
+        elif find "$SCRIPT_DIR/common" "$SCRIPT_DIR/daemon" "$SCRIPT_DIR/client" "$SCRIPT_DIR/cli" "$SCRIPT_DIR/xmake.lua" \
+             -type f -newer "$BUILD_DIR/lethe" -print -quit 2>/dev/null | grep -q .; then
+            info "Обнаружены изменённые исходники — выполняется пересборка..."
+            needs_build="1"
+        fi
+    fi
+    if [[ "$needs_build" == "0" ]]; then
+        info "Найдена актуальная release-сборка в $BUILD_DIR"
         return 0
     fi
     if ! command -v xmake >/dev/null 2>&1; then
-        err "xmake не найден в PATH — не удалось собрать проект."
+        err "xmake не найден в PATH — установите xmake и зависимости сборки (clang, qt6-base, qt6-declarative, qt6-svg, libsodium, zlib, qrencode, zxing-cpp)."
         exit 1
     fi
+    local mold_flag="--use_mold=false"
+    if command -v mold >/dev/null 2>&1; then
+        mold_flag="--use_mold=true"
+    fi
     compile_translations_if_needed
-    info "Сборка Lethe (Clang + mold, release)..."
+    info "Сборка Lethe (Clang, release)..."
     (
         cd "$SCRIPT_DIR"
-        xmake f -m release --toolchain=clang --ld=clang++ -y >/dev/null
+        if ! xmake f -m release --toolchain=clang --ld=clang++ "$mold_flag" -y; then
+            err "Не удалось сконфигурировать сборку xmake."
+            exit 1
+        fi
         xmake build
     )
     if [[ ! -x "$BUILD_DIR/lethe" || ! -x "$BUILD_DIR/lethed" || ! -x "$BUILD_DIR/lethe-ctl" ]]; then
@@ -91,7 +163,8 @@ cleanup_local_shadow_copies() {
     if [[ ${#found[@]} -gt 0 ]]; then
         warn "Обнаружены старые копии в ~/.local/bin (они могут перекрывать /usr/local/bin в PATH):"
         printf "  - %s\n" "${found[@]}"
-        read -r -p "Удалить старые копии из ~/.local/bin? [Y/n]: " ans
+        local ans=""
+        prompt_read "Удалить старые копии из ~/.local/bin? [Y/n]: " ans "y"
         if [[ -z "$ans" || "$ans" =~ ^[YyДд]$ ]]; then
             rm -f "${found[@]}"
             ok "Старые копии в ~/.local/bin удалены."
@@ -112,12 +185,20 @@ stop_running_lethed() {
     if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files lethed.service >/dev/null 2>&1; then
         sudo systemctl stop lethed.service 2>/dev/null || true
     fi
-    # Stop any manually/pkexec-launched lethed instance before replacing the binary
+    # Stop any manually/pkexec-launched lethed instance gracefully so routes/DNS/nftables roll back cleanly
     if pgrep -x lethed >/dev/null 2>&1; then
         info "Остановка запущенного процесса lethed..."
         sudo pkill -TERM -x lethed 2>/dev/null || true
-        sleep 0.5
-        sudo pkill -KILL -x lethed 2>/dev/null || true
+        for _ in $(seq 1 25); do
+            if ! pgrep -x lethed >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.2
+        done
+        if pgrep -x lethed >/dev/null 2>&1; then
+            warn "lethed не завершился за 5 секунд — принудительное завершение..."
+            sudo pkill -KILL -x lethed 2>/dev/null || true
+        fi
     fi
 }
 
@@ -201,7 +282,8 @@ action_uninstall() {
     cleanup_local_shadow_copies
 
     if [[ -d "$HOME/.config/Lethe" || -d "$HOME/.local/share/Lethe" || -f "$HOME/.config/autostart/lethe.desktop" ]]; then
-        read -r -p "Удалить также пользовательские настройки и зашифрованные профили (~/.config/Lethe, ~/.local/share/Lethe)? [y/N]: " ans
+        local ans=""
+        prompt_read "Удалить также пользовательские настройки и зашифрованные профили (~/.config/Lethe, ~/.local/share/Lethe)? [y/N]: " ans "n"
         if [[ "$ans" =~ ^[YyДд]$ ]]; then
             rm -rf "$HOME/.config/Lethe" "$HOME/.local/share/Lethe" "$HOME/.config/autostart/lethe.desktop"
             ok "Пользовательские данные Lethe удалены."
@@ -241,7 +323,8 @@ show_menu() {
     echo "  4) Проверить статус установки"
     echo "  0) Выход"
     echo ""
-    read -r -p "Выберите действие [1/2/3/4/0]: " choice
+    local choice=""
+    prompt_read "Выберите действие [1/2/3/4/0]: " choice "0"
     case "$choice" in
         1) action_install ;;
         2) action_update ;;
@@ -257,10 +340,18 @@ case "${1:-}" in
     --update|-u)    action_update ;;
     --uninstall|-r) action_uninstall ;;
     --status|-s)    action_status ;;
+    --menu|-m)      show_menu ;;
     --help|-h)
-        echo "Использование: $0 [--install | --update | --uninstall | --status]"
-        echo "Без аргументов открывает интерактивное меню."
+        echo "Использование: $0 [--install | --update | --uninstall | --status | --menu]"
+        echo "При локальном запуске без аргументов открывает интерактивное меню."
+        echo "При запуске через 'curl -fsSL ... | bash' автоматически клонирует, собирает и устанавливает Lethe."
         ;;
-    "") show_menu ;;
+    "")
+        if [[ "$REMOTE_MODE" == "1" ]]; then
+            action_install
+        else
+            show_menu
+        fi
+        ;;
     *)  err "Неизвестный аргумент: $1"; exit 1 ;;
 esac

@@ -10,6 +10,7 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace Qt::StringLiterals;
@@ -24,6 +25,33 @@ void handlePosixSignal(int) {
         const auto ignored = ::write(g_sigPipe[1], &b, 1);
         (void)ignored;
     }
+}
+
+void installSignalHandler(int signum, void (*handler)(int)) {
+    struct sigaction sa {};
+    sa.sa_handler = handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // No SA_RESTART so blocking syscalls return EINTR promptly
+    (void)::sigaction(signum, &sa, nullptr);
+}
+
+bool shouldDaemonizeArgs(int argc, char* argv[]) {
+    bool wantDaemon = false;
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0
+            || std::strcmp(a, "-v") == 0 || std::strcmp(a, "--version") == 0) {
+            return false;
+        }
+        if (std::strcmp(a, "-s") == 0 || std::strcmp(a, "--socket") == 0) {
+            ++i; // Skip option value so '--socket -d' isn't misread as '-d'
+            continue;
+        }
+        if (std::strcmp(a, "--daemonize") == 0 || std::strcmp(a, "-d") == 0) {
+            wantDaemon = true;
+        }
+    }
+    return wantDaemon;
 }
 
 bool daemonizeBeforeQt() {
@@ -42,6 +70,7 @@ bool daemonizeBeforeQt() {
     if (pid2 > 0) {
         ::_exit(0);
     }
+    (void)::umask(027);
     (void)::chdir("/");
     const int devnull = ::open("/dev/null", O_RDWR);
     if (devnull >= 0) {
@@ -58,12 +87,12 @@ bool daemonizeBeforeQt() {
 } // namespace
 
 int main(int argc, char* argv[]) {
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--daemonize") == 0 || std::strcmp(argv[i], "-d") == 0) {
-            if (!daemonizeBeforeQt()) {
-                return 1;
-            }
-            break;
+    // Ignore SIGPIPE so a broken pipe (e.g. nft/socket disconnect) never terminates lethed abruptly
+    installSignalHandler(SIGPIPE, SIG_IGN);
+
+    if (shouldDaemonizeArgs(argc, argv)) {
+        if (!daemonizeBeforeQt()) {
+            return 1;
         }
     }
 
@@ -79,9 +108,11 @@ int main(int argc, char* argv[]) {
     QCommandLineOption socketOpt({u"s"_s, u"socket"_s}, u"Unix domain socket path"_s, u"path"_s);
     QCommandLineOption userOpt({u"u"_s, u"user"_s}, u"Run in user session socket mode"_s);
     QCommandLineOption daemonizeOpt({u"d"_s, u"daemonize"_s}, u"Detach into background service"_s);
+    QCommandLineOption verboseOpt(u"verbose"_s, u"Enable verbose debug logging"_s);
     parser.addOption(socketOpt);
     parser.addOption(userOpt);
     parser.addOption(daemonizeOpt);
+    parser.addOption(verboseOpt);
     parser.process(app);
 
     QString socketPath = parser.value(socketOpt);
@@ -91,11 +122,18 @@ int main(int argc, char* argv[]) {
             : lethe::ipc::systemDaemonSocketPath();
     }
 
+    if (!parser.isSet(verboseOpt)) {
+        lethe::log::Logger::instance().setMinimumLevel(lethe::log::Level::Info);
+    }
     if (::geteuid() == 0) {
         lethe::log::Logger::instance().setLogFilePath(u"/var/log/lethed.log"_s);
     }
 
     lethe::daemon::TunnelDaemon daemon;
+    if (::geteuid() == 0) {
+        daemon.recoverFromPreviousCrash();
+    }
+
     lethe::daemon::DaemonIpcServer server(&daemon);
 
     if (auto res = server.start(socketPath); !res) {
@@ -104,23 +142,27 @@ int main(int argc, char* argv[]) {
     }
 
     if (::pipe2(g_sigPipe, O_NONBLOCK | O_CLOEXEC) == 0) {
-        std::signal(SIGINT, handlePosixSignal);
-        std::signal(SIGTERM, handlePosixSignal);
+        installSignalHandler(SIGINT, handlePosixSignal);
+        installSignalHandler(SIGTERM, handlePosixSignal);
+        installSignalHandler(SIGHUP, handlePosixSignal);
         auto* notifier = new QSocketNotifier(g_sigPipe[0], QSocketNotifier::Read, &app);
-        QObject::connect(notifier, &QSocketNotifier::activated, &app, [&, notifier]() {
+        QObject::connect(notifier, &QSocketNotifier::activated, &app, [&, notifier] {
             notifier->setEnabled(false);
             char b = 0;
             while (::read(g_sigPipe[0], &b, 1) > 0) {}
             lethe::log::info(u"Daemon"_s, u"Shutdown signal received, tearing down active tunnel"_s);
-            (void)daemon.deactivate();
+            if (auto res = daemon.deactivate(); !res) {
+                lethe::log::warning(u"Daemon"_s, u"Teardown warning: %1"_s.arg(res.error()));
+            }
             server.stop();
             app.quit();
         });
     }
 
     const int rc = app.exec();
-    std::signal(SIGINT, SIG_DFL);
-    std::signal(SIGTERM, SIG_DFL);
+    installSignalHandler(SIGINT, SIG_DFL);
+    installSignalHandler(SIGTERM, SIG_DFL);
+    installSignalHandler(SIGHUP, SIG_DFL);
     if (g_sigPipe[0] >= 0) { ::close(g_sigPipe[0]); g_sigPipe[0] = -1; }
     if (g_sigPipe[1] >= 0) { ::close(g_sigPipe[1]); g_sigPipe[1] = -1; }
     return rc;

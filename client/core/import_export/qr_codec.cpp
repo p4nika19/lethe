@@ -1,7 +1,10 @@
 #include "client/core/import_export/qr_codec.h"
 
+#include "common/protocol/vpn_uri.h"
+
 #include <QBuffer>
 #include <QByteArray>
+#include <QPainter>
 
 #include <qrencode.h>
 #include <ZXing/ReadBarcode.h>
@@ -35,6 +38,11 @@ std::expected<QImage, QString> QrCodec::encode(
                           reinterpret_cast<const unsigned char*>(utf8.constData()),
                           0, QR_ECLEVEL_M),
         deleter);
+    if (!qr) {
+        qr.reset(QRcode_encodeData(static_cast<int>(utf8.size()),
+                                   reinterpret_cast<const unsigned char*>(utf8.constData()),
+                                   0, QR_ECLEVEL_L));
+    }
 
     if (!qr) {
         return std::unexpected(u"libqrencode failed (payload may exceed QR capacity: %1 bytes)"_s.arg(utf8.size()));
@@ -82,12 +90,44 @@ std::expected<QString, QString> QrCodec::encodePngDataUrl(
     return u"data:image/png;base64,"_s + QString::fromLatin1(png.toBase64());
 }
 
+std::expected<QStringList, QString> QrCodec::encodeMultiPartDataUrls(
+    const protocol::TunnelConfig& cfg,
+    int modulePx,
+    int quietModules,
+    int maxChunkBytes) {
+    auto payloads = protocol::encodeMultiPartQrPayloads(cfg, maxChunkBytes);
+    if (!payloads) {
+        return std::unexpected(payloads.error());
+    }
+
+    QStringList urls;
+    urls.reserve(payloads->size());
+    for (const QString& payload : *payloads) {
+        auto url = encodePngDataUrl(payload, modulePx, quietModules);
+        if (!url) {
+            return std::unexpected(url.error());
+        }
+        urls.append(std::move(*url));
+    }
+    return urls;
+}
+
 std::expected<QString, QString> QrCodec::decode(const QImage& image) {
     if (image.isNull()) {
         return std::unexpected(u"Empty or invalid image provided for QR decoding"_s);
     }
 
-    const QImage gray = image.convertToFormat(QImage::Format_Grayscale8);
+    QImage prepared = image;
+    if (prepared.hasAlphaChannel()) {
+        QImage flattened(prepared.size(), QImage::Format_RGB32);
+        flattened.fill(Qt::white);
+        QPainter painter(&flattened);
+        painter.drawImage(0, 0, prepared);
+        painter.end();
+        prepared = std::move(flattened);
+    }
+
+    const QImage gray = prepared.convertToFormat(QImage::Format_Grayscale8);
     const ZXing::ImageView view(
         gray.constBits(),
         gray.width(),

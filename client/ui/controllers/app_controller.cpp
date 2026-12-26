@@ -3,6 +3,7 @@
 #include "client/core/import_export/config_importer.h"
 #include "client/core/import_export/qr_codec.h"
 #include "common/crypto/keys.h"
+#include "common/ipc/ipc_protocol.h"
 #include "common/logging/logger.h"
 #include "common/network/cidr.h"
 #include "common/protocol/awg_presets.h"
@@ -16,14 +17,19 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
 #include <QImage>
 #include <QLocale>
+#include <QMimeData>
+#include <QPointer>
 #include <QProcess>
 #include <QQmlEngine>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QtConcurrent>
 
 #include <algorithm>
 #include <unistd.h>
@@ -69,7 +75,11 @@ namespace {
     QT_TRANSLATE_NOOP("Doctor", "lethed daemon not reachable"),
 };
 
-std::optional<uint32_t> optUintFromMap(const QVariantMap& m, const QString& key) {
+std::optional<uint32_t> optUintFromMap(
+    const QVariantMap& m,
+    const QString& key,
+    const QString& fieldLabel,
+    QStringList* parseErrors) {
     const QString s = m.value(key).toString().trimmed();
     if (s.isEmpty()) {
         return std::nullopt;
@@ -77,6 +87,9 @@ std::optional<uint32_t> optUintFromMap(const QVariantMap& m, const QString& key)
     bool ok = false;
     const qulonglong v = s.toULongLong(&ok);
     if (!ok || v > 0xFFFFFFFFULL) {
+        if (parseErrors) {
+            parseErrors->append(u"%1: invalid unsigned integer '%2'"_s.arg(fieldLabel, s));
+        }
         return std::nullopt;
     }
     return static_cast<uint32_t>(v);
@@ -93,6 +106,33 @@ QStringList splitListField(const QString& raw) {
     return out;
 }
 
+bool isValidDomainName(const QString& domain) {
+    if (domain.isEmpty() || domain.size() > 253 || !domain.contains(u'.')) {
+        return false;
+    }
+    static const QRegularExpression re(
+        uR"(^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$)"_s);
+    return re.match(domain).hasMatch();
+}
+
+QVariantList buildActiveProcessesVariant(
+    const QList<sys::ActiveProcessGroup>& groups,
+    const QStringList& excludedApps) {
+    QVariantList list;
+    list.reserve(groups.size());
+    for (const auto& g : groups) {
+        list.append(QVariantMap{
+            {u"name"_s, g.displayName},
+            {u"path"_s, g.executablePath},
+            {u"cgroup"_s, g.cgroupPath},
+            {u"count"_s, g.processCount},
+            {u"pid"_s, g.samplePid},
+            {u"excluded"_s, excludedApps.contains(g.executablePath)},
+        });
+    }
+    return list;
+}
+
 } // namespace
 
 AppController::AppController(QObject* parent) : QObject(parent) {
@@ -104,15 +144,29 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         &m_daemonClient, &m_profileManager, this);
 
     m_profileModel = std::make_unique<ProfileListModel>(&m_profileManager, this);
+    m_allProfilesModel = std::make_unique<ProfileListModel>(&m_profileManager, this);
+    m_allProfilesModel->setFilteringEnabled(false);
     m_logModel = std::make_unique<LogListModel>(this);
 
     m_toastTimer.setSingleShot(true);
-    connect(&m_toastTimer, &QTimer::timeout, this, [this]() {
+    connect(&m_toastTimer, &QTimer::timeout, this, [this] {
         m_toastMessage.clear();
         emit toastChanged();
     });
 
-    connect(&m_clockTimer, &QTimer::timeout, this, [this]() {
+    m_clipboardClearTimer.setSingleShot(true);
+    connect(&m_clipboardClearTimer, &QTimer::timeout, this, [this] {
+        if (m_lastSecretClipboardText.isEmpty()) {
+            return;
+        }
+        if (QClipboard* cb = QGuiApplication::clipboard(); cb && cb->text() == m_lastSecretClipboardText) {
+            cb->clear();
+        }
+        crypto::secureWipe(m_lastSecretClipboardText);
+    });
+
+    // Fallback uptime/handshake ticker (restarted on daemon telemetry so we only emit at 1 Hz, not 2 Hz)
+    connect(&m_clockTimer, &QTimer::timeout, this, [this] {
         if (isConnected()) {
             emit telemetryChanged();
         }
@@ -120,23 +174,27 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     m_clockTimer.start(1000);
 
     m_elevationPollTimer.setInterval(200);
-    connect(&m_elevationPollTimer, &QTimer::timeout, this, [this]() {
+    connect(&m_elevationPollTimer, &QTimer::timeout, this, [this] {
         ++m_elevationPollAttempts;
-        if (m_daemonClient.connectToSocket(ipc::systemDaemonSocketPath(), 150)) {
+        m_switchingDaemonSocket = true;
+        const bool switched = m_daemonClient.trySwitchSocket(ipc::systemDaemonSocketPath(), 150);
+        m_switchingDaemonSocket = false;
+        if (switched) {
             m_elevationPollTimer.stop();
             m_elevatingDaemon = false;
             m_daemonMode = DaemonMode::System;
-            m_daemonPrivileged = true;
             if (m_embeddedServer) {
                 m_embeddedServer->stop();
                 m_embeddedServer.reset();
                 m_embeddedDaemon.reset();
             }
-            emit daemonStateChanged();
-            runDoctor();
-            showToast(tr("Privileged lethed service connected"));
             const QString pending = m_pendingConnectProfileId;
             m_pendingConnectProfileId.clear();
+            emit daemonStateChanged();
+            refreshDaemonPrivileges(false);
+            m_connectionManager->refreshStatus();
+            runDoctor();
+            showToast(tr("Privileged lethed service connected"));
             if (!pending.isEmpty()) {
                 m_connectionManager->connectProfile(pending);
             }
@@ -151,26 +209,53 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         }
     });
 
-    connect(&m_profileManager, &core::ProfileManager::profilesChanged, this, [this]() {
+    m_daemonReconnectTimer.setSingleShot(true);
+    connect(&m_daemonReconnectTimer, &QTimer::timeout, this, &AppController::attemptDaemonReconnect);
+
+    connect(&m_profileManager, &core::ProfileManager::profilesChanged, this, [this] {
+        const QString prevId = m_selectedProfileId;
         ensureSelectedProfileValid();
-        emit selectedProfileChanged();
+        if (m_selectedProfileId != prevId) {
+            emit selectedProfileIdChanged();
+            emit selectedProfileChanged();
+        }
+        emit selectedProfileMetaChanged();
+        emit splitFirewallChanged();
     });
-    connect(&m_profileManager, &core::ProfileManager::lockStateChanged, this, [this]() {
+    connect(&m_profileManager, &core::ProfileManager::lockStateChanged, this, [this] {
         emit vaultStateChanged();
     });
 
-    connect(&m_daemonClient, &core::DaemonClient::connectionChanged, this, [this]() {
+    connect(&m_daemonClient, &core::DaemonClient::connectionChanged, this, [this](bool connected) {
+        if (!connected && !m_switchingDaemonSocket) {
+            m_daemonPrivileged = false;
+            m_daemonMode = DaemonMode::Offline;
+            if (!m_headless && !m_elevatingDaemon) {
+                m_daemonReconnectAttempts = 0;
+                m_daemonReconnectTimer.start(1200);
+            }
+        }
         emit daemonStateChanged();
     });
 
-    connect(m_connectionManager.get(), &core::ConnectionManager::telemetryChanged, this,
+    connect(m_connectionManager.get(), &core::ConnectionManager::connectionStateChanged, this,
             [this](const ipc::TelemetrySnapshot& snap) {
-                m_profileModel->setActiveProfileId(
-                    snap.state == ipc::TunnelState::Disconnected ? QString{} : snap.activeProfileId);
+                const QString activeId =
+                    (snap.state == ipc::TunnelState::Disconnected) ? QString{} : snap.activeProfileId;
+                m_profileModel->setActiveProfileId(activeId);
+                m_allProfilesModel->setActiveProfileId(activeId);
+                emit connectionStateChanged();
+                emit telemetryChanged();
+            });
+    connect(m_connectionManager.get(), &core::ConnectionManager::telemetryChanged, this,
+            [this](const ipc::TelemetrySnapshot&) {
+                if (isConnected()) {
+                    m_clockTimer.start(1000); // Synchronize fallback ticker so we emit once per second
+                }
                 emit telemetryChanged();
             });
     connect(m_connectionManager.get(), &core::ConnectionManager::trafficHistoryUpdated,
-            this, &AppController::trafficHistoryChanged);
+            this, &AppController::rebuildTrafficHistoryCache);
     connect(m_connectionManager.get(), &core::ConnectionManager::errorOccurred,
             this, [this](const QString& msg) { showToast(msg, true); });
 
@@ -182,7 +267,7 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     connect(m_diagnosticsManager.get(), &core::DiagnosticsManager::profilePingUpdated, this,
             [this](const QString& id, int) {
                 if (id == m_selectedProfileId) {
-                    emit selectedProfileChanged();
+                    emit selectedProfileMetaChanged();
                 }
             });
     connect(m_diagnosticsManager.get(), &core::DiagnosticsManager::benchmarkProgress, this,
@@ -198,32 +283,35 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                 m_sortAfterBenchmark = false;
                 if (shouldSort) {
                     m_profileModel->sortByLatency();
+                    m_allProfilesModel->sortByLatency();
                 }
                 emit diagnosticsChanged();
                 showToast(tr("Ping complete: %1/%2 reachable").arg(reachable).arg(total));
             });
     connect(m_diagnosticsManager.get(), &core::DiagnosticsManager::networkProbeReady,
-            this, [this](const core::NetworkProbeResult& res) {
+            this, [this](const core::NetworkProbeResult&) {
+                emit diagnosticsChanged();
+            });
+    connect(m_diagnosticsManager.get(), &core::DiagnosticsManager::networkProbeFinished,
+            this, [this](const core::NetworkProbeResult&) {
                 m_probeRunning = false;
-                m_publicIp = res.publicIpv4.isEmpty()
-                    ? (res.error.isEmpty() ? u"—"_s : tr("Unavailable"))
-                    : res.publicIpv4;
-                m_dnsProbeText = res.dnsResolvedOk
-                    ? tr("Resolved in %1 ms").arg(res.dnsLatencyMs)
-                    : tr("DNS lookup pending/failed");
                 emit diagnosticsChanged();
             });
 }
 
 AppController::~AppController() {
     m_elevationPollTimer.stop();
-    m_daemonClient.disconnectFromDaemon();
-    if (m_pkexecProcess && m_pkexecProcess->state() != QProcess::NotRunning) {
-        // Avoid blocking shutdown on a SUID pkexec dialog child process
-        m_pkexecProcess->disconnect();
-        m_pkexecProcess->setParent(nullptr);
-        (void)m_pkexecProcess.release();
-    }
+    m_daemonReconnectTimer.stop();
+    m_toastTimer.stop();
+    m_clockTimer.stop();
+    m_clipboardClearTimer.stop();
+    crypto::secureWipe(m_lastSecretClipboardText);
+
+    // Close daemon IPC silently so no signals/callbacks fire on a destroying controller
+    m_daemonClient.disconnect(this);
+    m_daemonClient.closeSilently();
+    detachPkexecProcess(false);
+
     if (m_translatorInstalled) {
         QCoreApplication::removeTranslator(&m_translator);
         m_translatorInstalled = false;
@@ -231,6 +319,44 @@ AppController::~AppController() {
     if (m_embeddedServer) {
         m_embeddedServer->stop();
     }
+}
+
+void AppController::detachPkexecProcess(bool terminateFirst) {
+    if (!m_pkexecProcess) {
+        return;
+    }
+    if (m_pkexecProcess->state() != QProcess::NotRunning) {
+        QProcess* raw = m_pkexecProcess.release();
+        raw->disconnect(this);
+        raw->setParent(nullptr);
+        // Clean up heap allocation automatically once pkexec finishes (eliminates leak)
+        QObject::connect(raw, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                         raw, &QObject::deleteLater);
+        if (terminateFirst) {
+            raw->terminate();
+        }
+    } else {
+        m_pkexecProcess.reset();
+    }
+}
+
+QString AppController::fileUrlToLocalPath(const QUrl& url) {
+    return url.isLocalFile() ? url.toLocalFile() : url.toString();
+}
+
+void AppController::saveSettingsAndWarn() {
+    if (!m_settings.save()) {
+        const QString msg = tr("Failed to save settings");
+        log::warning(u"Settings"_s, msg);
+        showToast(msg, true);
+    }
+}
+
+void AppController::commitSplitTunnelChange() {
+    saveSettingsAndWarn();
+    m_connectionManager->syncSplitTunnel();
+    emit splitFirewallChanged();
+    emit settingsChanged();
 }
 
 void AppController::attachQmlEngine(QQmlEngine* engine) {
@@ -246,16 +372,11 @@ void AppController::applyLanguage(const QString& langCode) {
         m_translatorInstalled = false;
     }
 
-    if (wantRu) {
-        if (m_translator.load(u":/i18n/lethe_ru.qm"_s)) {
-            QCoreApplication::installTranslator(&m_translator);
-            m_translatorInstalled = true;
-        }
+    if (wantRu && m_translator.load(u":/i18n/lethe_ru.qm"_s)) {
+        QCoreApplication::installTranslator(&m_translator);
+        m_translatorInstalled = true;
     }
 
-    if (m_dnsProbeText == u"Not tested"_s || m_dnsProbeText == u"Не проверялось"_s) {
-        m_dnsProbeText = tr("Not tested");
-    }
     rebuildDoctorChecks(m_lastDoctorReport);
 
     if (m_qmlEngine) {
@@ -264,23 +385,49 @@ void AppController::applyLanguage(const QString& langCode) {
 
     emit languageChanged();
     emit daemonStateChanged();
+    emit connectionStateChanged();
     emit telemetryChanged();
-    emit selectedProfileChanged();
+    emit trafficHistoryChanged();
+    emit selectedProfileMetaChanged();
     emit diagnosticsChanged();
     emit settingsChanged();
 }
 
 void AppController::rebuildDoctorChecks(const ipc::DoctorReport& report) {
     QVariantList checks;
+    checks.reserve(report.checks.size());
     for (const auto& c : report.checks) {
+        QString severity = u"ok"_s;
+        if (!c.ok) {
+            const bool isHardBlocker = (c.name == u"TUN Device (/dev/net/tun)"_s
+                                        || c.name == u"Daemon IPC"_s);
+            severity = isHardBlocker ? u"err"_s : u"warn"_s;
+        }
         checks.append(QVariantMap{
             {u"name"_s, QCoreApplication::translate("Doctor", c.name.toUtf8().constData())},
             {u"ok"_s, c.ok},
+            {u"severity"_s, severity},
             {u"detail"_s, QCoreApplication::translate("Doctor", c.detail.toUtf8().constData())},
         });
     }
     m_doctorChecks = checks;
     emit diagnosticsChanged();
+}
+
+void AppController::rebuildTrafficHistoryCache() {
+    const auto& hist = m_connectionManager->trafficHistory();
+    m_cachedRxHistory.clear();
+    m_cachedTxHistory.clear();
+    m_cachedRxHistory.reserve(hist.size());
+    m_cachedTxHistory.reserve(hist.size());
+    double maxVal = 1024.0;
+    for (const auto& s : hist) {
+        m_cachedRxHistory.append(s.rxBytesPerSec);
+        m_cachedTxHistory.append(s.txBytesPerSec);
+        maxVal = std::max({maxVal, s.rxBytesPerSec, s.txBytesPerSec});
+    }
+    m_cachedMaxHistoryRate = maxVal * 1.15;
+    emit trafficHistoryChanged();
 }
 
 int AppController::languageIndex() const {
@@ -291,11 +438,13 @@ int AppController::languageIndex() const {
 
 void AppController::setLanguage(const QString& lang) {
     const QString norm = (lang == u"ru"_s || lang == u"en"_s) ? lang : u"auto"_s;
-    if (m_settings.language == norm && m_translatorInstalled == (norm == u"ru"_s)) {
+    const bool wantRu = (norm == u"ru"_s)
+        || (norm == u"auto"_s && QLocale::system().language() == QLocale::Russian);
+    if (m_settings.language == norm && m_translatorInstalled == wantRu) {
         return;
     }
     m_settings.language = norm;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     applyLanguage(norm);
 }
 
@@ -322,8 +471,8 @@ QString AppController::daemonModeLabel() const {
 }
 
 void AppController::initialize(bool headless) {
+    m_headless = headless;
     applyLanguage(m_settings.language);
-    m_dnsProbeText = tr("Not tested");
     const QString logDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (!logDir.isEmpty()) {
         log::Logger::instance().setLogFilePath(QDir(logDir).filePath(u"logs/lethe.log"_s));
@@ -331,19 +480,22 @@ void AppController::initialize(bool headless) {
 
     if (auto res = m_profileManager.load(); !res) {
         log::warning(u"Vault"_s, res.error());
+        if (m_profileManager.hasLoadError()) {
+            showToast(res.error(), true);
+        }
     }
+    emit vaultStateChanged();
 
-    if (!m_settings.lastProfileId.isEmpty() && m_profileManager.findById(m_settings.lastProfileId)) {
+    if (!m_settings.lastProfileId.isEmpty() && m_profileManager.findPtrById(m_settings.lastProfileId)) {
         m_selectedProfileId = m_settings.lastProfileId;
     }
     ensureSelectedProfileValid();
 
+    m_pendingAutoConnectOnLaunch = !headless && m_settings.connectOnLaunch
+        && !m_selectedProfileId.isEmpty() && !vaultLocked();
+
     setupDaemonConnection(headless);
     runDoctor();
-
-    if (!headless && m_settings.connectOnLaunch && !m_selectedProfileId.isEmpty() && !vaultLocked()) {
-        connectSelected();
-    }
 }
 
 QString AppController::locateLethedBinary() {
@@ -363,47 +515,69 @@ QString AppController::locateLethedBinary() {
     return QStandardPaths::findExecutable(u"lethed"_s);
 }
 
-void AppController::refreshDaemonPrivileges() {
+void AppController::refreshDaemonPrivileges(bool connectAfterIfRequested) {
     if (!m_daemonClient.isConnected()) {
         m_daemonPrivileged = false;
         emit daemonStateChanged();
         return;
     }
-    m_daemonClient.sendCommandAsync(u"ping"_s, {}, [this](std::expected<QJsonObject, QString> reply) {
-        if (reply) {
-            m_daemonPrivileged = reply->value(u"privileged"_s).toBool(false);
-        } else {
-            m_daemonPrivileged = false;
+    QPointer<AppController> guard(this);
+    m_daemonClient.sendCommandAsync(u"ping"_s, {}, [guard, connectAfterIfRequested](std::expected<QJsonObject, QString> reply) {
+        if (!guard) {
+            return;
         }
-        emit daemonStateChanged();
+        if (reply) {
+            guard->m_daemonPrivileged = reply->value(u"privileged"_s).toBool(false);
+        } else {
+            guard->m_daemonPrivileged = false;
+        }
+        emit guard->daemonStateChanged();
+
+        // Arm Strict Kill Switch immediately on launch when privileged daemon is reachable
+        if (guard->m_daemonPrivileged && guard->m_settings.killSwitch.enabled
+            && guard->m_settings.killSwitch.strictMode) {
+            guard->m_connectionManager->syncKillSwitch();
+        }
+
+        // Defer connectOnLaunch until after initial privilege probe so we never abort fresh connections or pop bogus pkexec
+        if (connectAfterIfRequested && guard->m_pendingAutoConnectOnLaunch) {
+            guard->m_pendingAutoConnectOnLaunch = false;
+            if (!guard->m_selectedProfileId.isEmpty() && !guard->vaultLocked()
+                && !guard->m_connectionManager->isConnectedOrBusy()) {
+                guard->connectSelected();
+            }
+        }
     });
 }
 
 void AppController::setupDaemonConnection(bool headless) {
-    // In headless/test mode, always isolate onto an embedded local daemon so tests never touch a live VPN!
     if (!headless) {
         if (m_daemonClient.connectToSocket(ipc::systemDaemonSocketPath(), 300)) {
             m_daemonMode = DaemonMode::System;
-            refreshDaemonPrivileges();
+            refreshDaemonPrivileges(true);
             m_connectionManager->refreshStatus();
             emit daemonStateChanged();
             return;
         }
         if (m_daemonClient.connectToSocket(ipc::userDaemonSocketPath(), 300)) {
             m_daemonMode = DaemonMode::User;
-            refreshDaemonPrivileges();
+            refreshDaemonPrivileges(true);
             m_connectionManager->refreshStatus();
             emit daemonStateChanged();
             return;
         }
     }
 
-    // Launch embedded local TunnelDaemon over private Unix socket so IPC, Doctor, and Simulation Mode work seamlessly
+    // Launch embedded local TunnelDaemon over user runtime dir socket (never world-writable /tmp when XDG_RUNTIME_DIR exists)
     m_embeddedDaemon = std::make_unique<daemon::TunnelDaemon>(this);
     m_embeddedServer = std::make_unique<daemon::DaemonIpcServer>(m_embeddedDaemon.get(), this);
 
-    const QString embeddedSock = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                                     .filePath(u"lethe-embedded-%1.sock"_s.arg(::getpid()));
+    QString sockBaseDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (sockBaseDir.isEmpty()) {
+        sockBaseDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    }
+    const QString embeddedSock = QDir(sockBaseDir).filePath(
+        u"lethe-embedded-%1.sock"_s.arg(::getpid()));
     if (auto started = m_embeddedServer->start(embeddedSock)) {
         if (m_daemonClient.connectToSocket(embeddedSock, 1000)) {
             m_daemonMode = headless ? DaemonMode::EmbeddedHeadless : DaemonMode::Embedded;
@@ -411,6 +585,10 @@ void AppController::setupDaemonConnection(bool headless) {
             if (!m_daemonPrivileged && !m_settings.simulationMode) {
                 log::info(u"Core"_s,
                           u"External lethed service not detected; will request root elevation via pkexec on connect"_s);
+            }
+            if (m_pendingAutoConnectOnLaunch) {
+                m_pendingAutoConnectOnLaunch = false;
+                connectSelected();
             }
         }
     } else {
@@ -421,17 +599,51 @@ void AppController::setupDaemonConnection(bool headless) {
     emit daemonStateChanged();
 }
 
-void AppController::startPrivilegedDaemon(const QString& connectProfileIdAfter) {
-    // First check if system daemon came online already
+void AppController::attemptDaemonReconnect() {
+    if (m_daemonClient.isConnected() || m_elevatingDaemon) {
+        return;
+    }
+    ++m_daemonReconnectAttempts;
     if (m_daemonClient.connectToSocket(ipc::systemDaemonSocketPath(), 250)) {
         m_daemonMode = DaemonMode::System;
-        m_daemonPrivileged = true;
+        m_daemonReconnectAttempts = 0;
+        refreshDaemonPrivileges(false);
+        m_connectionManager->refreshStatus();
+        runDoctor();
+        emit daemonStateChanged();
+        return;
+    }
+    if (m_daemonClient.connectToSocket(ipc::userDaemonSocketPath(), 250)) {
+        m_daemonMode = DaemonMode::User;
+        m_daemonReconnectAttempts = 0;
+        refreshDaemonPrivileges(false);
+        m_connectionManager->refreshStatus();
+        emit daemonStateChanged();
+        return;
+    }
+    if (m_daemonReconnectAttempts <= 6) {
+        const int delayMs = std::min(10000, 1500 * m_daemonReconnectAttempts);
+        m_daemonReconnectTimer.start(delayMs);
+    } else if (!m_embeddedServer) {
+        setupDaemonConnection(m_headless);
+    }
+}
+
+void AppController::startPrivilegedDaemon(const QString& connectProfileIdAfter) {
+    // Non-destructively probe system daemon socket (keeps embedded daemon alive if unavailable!)
+    m_switchingDaemonSocket = true;
+    const bool switched = m_daemonClient.trySwitchSocket(ipc::systemDaemonSocketPath(), 250);
+    m_switchingDaemonSocket = false;
+    if (switched) {
+        m_daemonMode = DaemonMode::System;
         if (m_embeddedServer) {
             m_embeddedServer->stop();
             m_embeddedServer.reset();
             m_embeddedDaemon.reset();
         }
         emit daemonStateChanged();
+        refreshDaemonPrivileges(false);
+        m_connectionManager->refreshStatus();
         runDoctor();
         if (!connectProfileIdAfter.isEmpty()) {
             m_connectionManager->connectProfile(connectProfileIdAfter);
@@ -462,15 +674,7 @@ void AppController::startPrivilegedDaemon(const QString& connectProfileIdAfter) 
     log::info(u"Core"_s, u"Requesting root elevation via pkexec for %1"_s.arg(lethedPath));
     showToast(tr("Authenticate via Polkit to start privileged lethed service"));
 
-    // Launch pkexec as a direct child QProcess (NOT startDetached):
-    // pkexec refuses to run if its parent exited ("Refusing to render service to dead parents.").
-    // lethed --daemonize double-forks cleanly once authenticated so pkexec finishes immediately with 0.
-    // Detach any timed-out prior pkexec process without blocking the GUI thread
-    if (m_pkexecProcess && m_pkexecProcess->state() != QProcess::NotRunning) {
-        m_pkexecProcess->disconnect();
-        m_pkexecProcess->setParent(nullptr);
-        (void)m_pkexecProcess.release();
-    }
+    detachPkexecProcess(true);
     m_pkexecProcess = std::make_unique<QProcess>(this);
     m_pkexecProcess->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -517,8 +721,9 @@ void AppController::startPrivilegedDaemon(const QString& connectProfileIdAfter) 
 }
 
 void AppController::ensureSelectedProfileValid() {
-    if (!m_selectedProfileId.isEmpty() && m_profileManager.findById(m_selectedProfileId)) {
+    if (!m_selectedProfileId.isEmpty() && m_profileManager.findPtrById(m_selectedProfileId)) {
         m_profileModel->setSelectedProfileId(m_selectedProfileId);
+        m_allProfilesModel->setSelectedProfileId(m_selectedProfileId);
         return;
     }
     if (!m_profileManager.profiles().isEmpty()) {
@@ -527,10 +732,16 @@ void AppController::ensureSelectedProfileValid() {
         m_selectedProfileId.clear();
     }
     m_profileModel->setSelectedProfileId(m_selectedProfileId);
+    m_allProfilesModel->setSelectedProfileId(m_selectedProfileId);
 }
 
 QString AppController::appVersion() const {
     return QString::fromLatin1(LETHE_VERSION_STR);
+}
+
+QString AppController::uiFontFamily() const {
+    const QString fam = QGuiApplication::font().family();
+    return fam.isEmpty() ? u"sans-serif"_s : fam;
 }
 
 void AppController::setTheme(const QString& theme) {
@@ -539,12 +750,21 @@ void AppController::setTheme(const QString& theme) {
         return;
     }
     m_settings.theme = norm;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
+    emit appearanceChanged();
     emit settingsChanged();
 }
 
 void AppController::toggleTheme() {
     setTheme(darkMode() ? u"light"_s : u"dark"_s);
+}
+
+void AppController::dismissToast() {
+    m_toastTimer.stop();
+    if (!m_toastMessage.isEmpty()) {
+        m_toastMessage.clear();
+        emit toastChanged();
+    }
 }
 
 void AppController::selectProfile(const QString& id) {
@@ -553,41 +773,16 @@ void AppController::selectProfile(const QString& id) {
     }
     m_selectedProfileId = id;
     m_profileModel->setSelectedProfileId(id);
+    m_allProfilesModel->setSelectedProfileId(id);
     m_settings.lastProfileId = id;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
+    emit selectedProfileIdChanged();
+    emit selectedProfileMetaChanged();
     emit selectedProfileChanged();
+    emit splitFirewallChanged();
 }
 
-QString AppController::selectedProfileName() const {
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
-        return p->config.name;
-    }
-    return tr("No tunnel selected");
-}
-
-QString AppController::selectedProfileEndpoint() const {
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
-        return p->config.peer.endpointString();
-    }
-    return u"—"_s;
-}
-
-QString AppController::selectedProfileVersion() const {
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
-        return protocol::versionToTag(p->config.detectVersion());
-    }
-    return u"—"_s;
-}
-
-QString AppController::selectedProfileIp() const {
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
-        return p->config.iface.addresses.value(0, u"—"_s);
-    }
-    return u"—"_s;
-}
-
-QString AppController::selectedProfileObfSummary() const {
-    auto p = m_profileManager.findById(m_selectedProfileId);
+QString AppController::obfSummaryForProfile(const core::TunnelProfile* p) const {
     if (!p) {
         return u"—"_s;
     }
@@ -597,32 +792,84 @@ QString AppController::selectedProfileObfSummary() const {
     }
     QStringList parts;
     if (o.jc) parts.append(u"Jc=%1"_s.arg(*o.jc));
-    if (o.s1 || o.s2) parts.append(u"S=%1/%2/%3/%4"_s.arg(o.s1.value_or(0)).arg(o.s2.value_or(0)).arg(o.s3.value_or(0)).arg(o.s4.value_or(0)));
+    if (o.s1 || o.s2) {
+        parts.append(u"S=%1/%2/%3/%4"_s
+                         .arg(o.s1.value_or(0))
+                         .arg(o.s2.value_or(0))
+                         .arg(o.s3.value_or(0))
+                         .arg(o.s4.value_or(0)));
+    }
     if (!o.headerProtectionKey.isEmpty()) parts.append(u"HPK"_s);
     if (!o.i1.isEmpty()) parts.append(u"CPS"_s);
-    if (protocol::parseBoolFlag(o.randomTrailers)) parts.append(u"Trailers"_s);
+    if (protocol::parseBoolFlag(o.randomTrailers)) parts.append(tr("Trailers"));
     return parts.join(u" · "_s);
 }
 
+QString AppController::selectedProfileName() const {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
+        return p->config.name;
+    }
+    return tr("No tunnel selected");
+}
+
+QString AppController::selectedProfileEndpoint() const {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
+        return p->config.peer.endpointString();
+    }
+    return u"—"_s;
+}
+
+QString AppController::selectedProfileVersion() const {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
+        return protocol::versionToTag(p->config.detectVersion());
+    }
+    return u"—"_s;
+}
+
+QString AppController::selectedProfileIp() const {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
+        return p->config.iface.addresses.value(0, u"—"_s);
+    }
+    return u"—"_s;
+}
+
+QString AppController::selectedProfileObfSummary() const {
+    return obfSummaryForProfile(m_profileManager.findPtrById(m_selectedProfileId));
+}
+
 QString AppController::selectedProfileDns() const {
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
         return p->config.iface.dnsServers.isEmpty() ? tr("System") : p->config.iface.dnsServers.join(u", "_s);
     }
     return u"—"_s;
 }
 
 int AppController::selectedProfileMtu() const {
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
         return p->config.iface.mtu;
     }
     return 1376;
 }
 
 int AppController::selectedProfilePingMs() const {
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
         return p->lastPingMs;
     }
     return core::kPingUnknown;
+}
+
+bool AppController::selectedProfileFavorite() const {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
+        return p->favorite;
+    }
+    return false;
+}
+
+bool AppController::selectedProfileFailover() const {
+    if (const auto* p = m_profileManager.findPtrById(m_selectedProfileId)) {
+        return p->failoverMember;
+    }
+    return false;
 }
 
 int AppController::connectionState() const {
@@ -667,9 +914,69 @@ QString AppController::activeProfileName() const {
     return m_connectionManager->telemetry().activeProfileName;
 }
 
+QString AppController::activeProfileVersion() const {
+    QString v = m_connectionManager->telemetry().protocolVersion;
+    if (!v.isEmpty()) {
+        return v;
+    }
+    if (const auto* p = m_profileManager.findPtrById(activeProfileId())) {
+        return protocol::versionToTag(p->config.detectVersion());
+    }
+    return selectedProfileVersion();
+}
+
+QString AppController::activeProfileEndpoint() const {
+    QString ep = m_connectionManager->telemetry().endpoint;
+    if (!ep.isEmpty()) {
+        return ep;
+    }
+    if (const auto* p = m_profileManager.findPtrById(activeProfileId())) {
+        return p->config.peer.endpointString();
+    }
+    return selectedProfileEndpoint();
+}
+
+QString AppController::activeProfileIp() const {
+    QString ip = m_connectionManager->telemetry().assignedIp;
+    if (!ip.isEmpty()) {
+        return ip;
+    }
+    if (const auto* p = m_profileManager.findPtrById(activeProfileId())) {
+        return p->config.iface.addresses.value(0, u"—"_s);
+    }
+    return selectedProfileIp();
+}
+
+QString AppController::activeProfileDns() const {
+    if (const auto* p = m_profileManager.findPtrById(activeProfileId())) {
+        return p->config.iface.dnsServers.isEmpty() ? tr("System") : p->config.iface.dnsServers.join(u", "_s);
+    }
+    return selectedProfileDns();
+}
+
+QString AppController::activeProfileObfSummary() const {
+    if (const auto* p = m_profileManager.findPtrById(activeProfileId())) {
+        return obfSummaryForProfile(p);
+    }
+    return selectedProfileObfSummary();
+}
+
+int AppController::activeProfileMtu() const {
+    if (const auto* p = m_profileManager.findPtrById(activeProfileId())) {
+        return p->config.iface.mtu;
+    }
+    return selectedProfileMtu();
+}
+
 QString AppController::activeBackendName() const {
-    const QString b = m_connectionManager->telemetry().backendName;
-    return b.isEmpty() ? u"idle"_s : b;
+    QString b = m_connectionManager->telemetry().backendName;
+    if (b.isEmpty() || b == u"idle"_s) {
+        return tr("idle");
+    }
+    if (b == u"simulation"_s) {
+        return tr("simulation");
+    }
+    return b;
 }
 
 QString AppController::activeInterfaceName() const {
@@ -679,32 +986,32 @@ QString AppController::activeInterfaceName() const {
 
 QString AppController::formatRate(double bytesPerSec) const {
     if (bytesPerSec < 0.5) {
-        return m_settings.useBitsPerSecond ? u"0 bps"_s : u"0 B/s"_s;
+        return m_settings.useBitsPerSecond ? tr("0 bps") : tr("0 B/s");
     }
     if (m_settings.useBitsPerSecond) {
         const double bits = bytesPerSec * 8.0;
-        if (bits >= 1e9) return u"%1 Gbps"_s.arg(bits / 1e9, 0, 'f', 2);
-        if (bits >= 1e6) return u"%1 Mbps"_s.arg(bits / 1e6, 0, 'f', 2);
-        if (bits >= 1e3) return u"%1 Kbps"_s.arg(bits / 1e3, 0, 'f', 1);
-        return u"%1 bps"_s.arg(static_cast<qint64>(bits));
+        if (bits >= 1e9) return tr("%1 Gbps").arg(bits / 1e9, 0, 'f', 2);
+        if (bits >= 1e6) return tr("%1 Mbps").arg(bits / 1e6, 0, 'f', 2);
+        if (bits >= 1e3) return tr("%1 Kbps").arg(bits / 1e3, 0, 'f', 1);
+        return tr("%1 bps").arg(static_cast<qint64>(bits));
     }
-    if (bytesPerSec >= 1024.0 * 1024.0 * 1024.0) return u"%1 GiB/s"_s.arg(bytesPerSec / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
-    if (bytesPerSec >= 1024.0 * 1024.0) return u"%1 MiB/s"_s.arg(bytesPerSec / (1024.0 * 1024.0), 0, 'f', 2);
-    if (bytesPerSec >= 1024.0) return u"%1 KiB/s"_s.arg(bytesPerSec / 1024.0, 0, 'f', 1);
-    return u"%1 B/s"_s.arg(static_cast<qint64>(bytesPerSec));
+    if (bytesPerSec >= 1024.0 * 1024.0 * 1024.0) return tr("%1 GiB/s").arg(bytesPerSec / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
+    if (bytesPerSec >= 1024.0 * 1024.0) return tr("%1 MiB/s").arg(bytesPerSec / (1024.0 * 1024.0), 0, 'f', 2);
+    if (bytesPerSec >= 1024.0) return tr("%1 KiB/s").arg(bytesPerSec / 1024.0, 0, 'f', 1);
+    return tr("%1 B/s").arg(static_cast<qint64>(bytesPerSec));
 }
 
-QString AppController::formatBytes(quint64 bytes) {
+QString AppController::formatBytes(quint64 bytes) const {
     if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
-        return u"%1 GiB"_s.arg(static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
+        return tr("%1 GiB").arg(static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
     }
     if (bytes >= 1024ULL * 1024ULL) {
-        return u"%1 MiB"_s.arg(static_cast<double>(bytes) / (1024.0 * 1024.0), 0, 'f', 2);
+        return tr("%1 MiB").arg(static_cast<double>(bytes) / (1024.0 * 1024.0), 0, 'f', 2);
     }
     if (bytes >= 1024ULL) {
-        return u"%1 KiB"_s.arg(static_cast<double>(bytes) / 1024.0, 0, 'f', 1);
+        return tr("%1 KiB").arg(static_cast<double>(bytes) / 1024.0, 0, 'f', 1);
     }
-    return u"%1 B"_s.arg(bytes);
+    return tr("%1 B").arg(bytes);
 }
 
 QString AppController::rxRateText() const {
@@ -767,78 +1074,94 @@ QString AppController::lastError() const {
 }
 
 QVariantList AppController::rxHistory() const {
-    QVariantList out;
-    const auto& hist = m_connectionManager->trafficHistory();
-    out.reserve(hist.size());
-    for (const auto& s : hist) {
-        out.append(s.rxBytesPerSec);
-    }
-    return out;
+    return m_cachedRxHistory;
 }
 
 QVariantList AppController::txHistory() const {
-    QVariantList out;
-    const auto& hist = m_connectionManager->trafficHistory();
-    out.reserve(hist.size());
-    for (const auto& s : hist) {
-        out.append(s.txBytesPerSec);
-    }
-    return out;
+    return m_cachedTxHistory;
 }
 
 double AppController::maxHistoryRate() const {
-    double m = 1024.0;
-    for (const auto& s : m_connectionManager->trafficHistory()) {
-        m = std::max({m, s.rxBytesPerSec, s.txBytesPerSec});
+    return m_cachedMaxHistoryRate;
+}
+
+QString AppController::maxHistoryRateText() const {
+    return formatRate(m_cachedMaxHistoryRate);
+}
+
+QString AppController::publicIp() const {
+    if (!m_diagnosticsManager->hasNetworkProbe()) {
+        return u"—"_s;
     }
-    return m * 1.15;
+    const auto& res = m_diagnosticsManager->lastNetworkProbe();
+    if (!res.publicIpv4.isEmpty()) {
+        return res.publicIpv4;
+    }
+    return res.error.isEmpty() ? u"—"_s : tr("Unavailable");
+}
+
+QString AppController::dnsProbeText() const {
+    if (!m_diagnosticsManager->hasNetworkProbe()) {
+        return tr("Not tested");
+    }
+    const auto& res = m_diagnosticsManager->lastNetworkProbe();
+    return res.dnsResolvedOk
+        ? tr("Resolved in %1 ms").arg(res.dnsLatencyMs)
+        : tr("DNS lookup pending/failed");
 }
 
 // Settings mutators
 void AppController::setInterfaceName(const QString& v) {
     const QString cleaned = v.trimmed().left(15);
-    static const QRegularExpression validIf(uR"(^[A-Za-z0-9_-]{1,15}$)"_s);
-    if (cleaned.isEmpty() || !validIf.match(cleaned).hasMatch() || cleaned == m_settings.interfaceName) {
+    if (!ipc::isValidTunnelInterfaceName(cleaned)) {
+        showToast(tr("Invalid TUN interface name (use 1–15 letters, digits, '_' or '-')"), true);
+        emit settingsChanged(); // Revert QML field back to valid stored value
+        return;
+    }
+    if (cleaned == m_settings.interfaceName) {
         return;
     }
     m_settings.interfaceName = cleaned;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
+    emit splitFirewallChanged();
     emit settingsChanged();
 }
 
 void AppController::setSimulationMode(bool v) {
     if (m_settings.simulationMode == v) return;
     m_settings.simulationMode = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
 void AppController::setUseBitsPerSecond(bool v) {
     if (m_settings.useBitsPerSecond == v) return;
     m_settings.useBitsPerSecond = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
+    emit appearanceChanged();
     emit settingsChanged();
     emit telemetryChanged();
+    emit trafficHistoryChanged();
 }
 
 void AppController::setAutoReconnect(bool v) {
     if (m_settings.autoReconnect == v) return;
     m_settings.autoReconnect = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
 void AppController::setFailoverEnabled(bool v) {
     if (m_settings.failoverEnabled == v) return;
     m_settings.failoverEnabled = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
 void AppController::setHandshakeWatchdog(bool v) {
     if (m_settings.handshakeWatchdog == v) return;
     m_settings.handshakeWatchdog = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
@@ -846,14 +1169,17 @@ void AppController::setHandshakeStaleSec(int v) {
     const int clamped = std::clamp(v, 60, 900);
     if (m_settings.handshakeStaleSec == clamped) return;
     m_settings.handshakeStaleSec = clamped;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
 void AppController::setMinimizeToTray(bool v) {
     if (m_settings.minimizeToTray == v) return;
     m_settings.minimizeToTray = v;
-    (void)m_settings.save();
+    if (m_settings.launchAtLogin) {
+        updateAutostartDesktopFile(true);
+    }
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
@@ -861,14 +1187,14 @@ void AppController::setLaunchAtLogin(bool v) {
     if (m_settings.launchAtLogin == v) return;
     m_settings.launchAtLogin = v;
     updateAutostartDesktopFile(v);
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
 void AppController::setConnectOnLaunch(bool v) {
     if (m_settings.connectOnLaunch == v) return;
     m_settings.connectOnLaunch = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     emit settingsChanged();
 }
 
@@ -877,57 +1203,74 @@ void AppController::updateAutostartDesktopFile(bool enabled) {
         + u"/autostart"_s;
     const QString desktopPath = QDir(autostartDir).filePath(u"lethe.desktop"_s);
     if (!enabled) {
-        QFile::remove(desktopPath);
+        if (QFile::exists(desktopPath) && !QFile::remove(desktopPath)) {
+            showToast(tr("Failed to remove autostart entry"), true);
+        }
         return;
     }
     QDir().mkpath(autostartDir);
     QSaveFile f(desktopPath);
-    if (f.open(QIODevice::WriteOnly)) {
-        const QString content =
-            u"[Desktop Entry]\nType=Application\nName=Lethe\nComment=AmneziaWG VPN Client\nExec=%1\nX-GNOME-Autostart-enabled=true\n"_s
-                .arg(QCoreApplication::applicationFilePath());
-        f.write(content.toUtf8());
-        (void)f.commit();
+    if (!f.open(QIODevice::WriteOnly)) {
+        showToast(tr("Failed to write autostart entry"), true);
+        return;
+    }
+    QString exePath = QCoreApplication::applicationFilePath();
+    exePath.replace(u'\\', u"\\\\"_s);
+    exePath.replace(u'"', u"\\\""_s);
+    const QString execLine = m_settings.minimizeToTray
+        ? u"\"%1\" --minimized"_s.arg(exePath)
+        : u"\"%1\""_s.arg(exePath);
+    const QString content =
+        u"[Desktop Entry]\nType=Application\nName=Lethe\nComment=AmneziaWG VPN Client\nExec=%1\nX-GNOME-Autostart-enabled=true\n"_s
+            .arg(execLine);
+    f.write(content.toUtf8());
+    if (!f.commit()) {
+        showToast(tr("Failed to write autostart entry"), true);
     }
 }
 
 void AppController::setKillSwitchEnabled(bool v) {
     if (m_settings.killSwitch.enabled == v) return;
     m_settings.killSwitch.enabled = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     m_connectionManager->syncKillSwitch();
+    emit splitFirewallChanged();
     emit settingsChanged();
 }
 
 void AppController::setKillSwitchStrict(bool v) {
     if (m_settings.killSwitch.strictMode == v) return;
     m_settings.killSwitch.strictMode = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     m_connectionManager->syncKillSwitch();
+    emit splitFirewallChanged();
     emit settingsChanged();
 }
 
 void AppController::setKillSwitchAllowLan(bool v) {
     if (m_settings.killSwitch.allowLan == v) return;
     m_settings.killSwitch.allowLan = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     m_connectionManager->syncKillSwitch();
+    emit splitFirewallChanged();
     emit settingsChanged();
 }
 
 void AppController::setKillSwitchBlockIpv6(bool v) {
     if (m_settings.killSwitch.blockIpv6Leaks == v) return;
     m_settings.killSwitch.blockIpv6Leaks = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     m_connectionManager->syncKillSwitch();
+    emit splitFirewallChanged();
     emit settingsChanged();
 }
 
 void AppController::setKillSwitchBlockDns(bool v) {
     if (m_settings.killSwitch.blockDnsLeaks == v) return;
     m_settings.killSwitch.blockDnsLeaks = v;
-    (void)m_settings.save();
+    saveSettingsAndWarn();
     m_connectionManager->syncKillSwitch();
+    emit splitFirewallChanged();
     emit settingsChanged();
 }
 
@@ -944,17 +1287,13 @@ void AppController::setSplitMode(int mode) {
                                                   : ipc::SplitTunnelMode::AllTraffic;
     if (m_settings.splitTunnel.mode == clamped) return;
     m_settings.splitTunnel.mode = clamped;
-    (void)m_settings.save();
-    m_connectionManager->syncSplitTunnel();
-    emit settingsChanged();
+    commitSplitTunnelChange();
 }
 
 void AppController::setSplitBypassLan(bool v) {
     if (m_settings.splitTunnel.bypassLan == v) return;
     m_settings.splitTunnel.bypassLan = v;
-    (void)m_settings.save();
-    m_connectionManager->syncSplitTunnel();
-    emit settingsChanged();
+    commitSplitTunnelChange();
 }
 
 QVariantList AppController::obfuscationPresets() const {
@@ -976,7 +1315,10 @@ void AppController::connectSelected() {
         showToast(tr("Import or create a tunnel profile first"), true);
         return;
     }
-    if (!m_settings.simulationMode && !m_daemonPrivileged) {
+    if (!m_daemonClient.isConnected()) {
+        attemptDaemonReconnect();
+    }
+    if (!m_settings.simulationMode && (!m_daemonClient.isConnected() || !m_daemonPrivileged)) {
         startPrivilegedDaemon(m_selectedProfileId);
         return;
     }
@@ -985,7 +1327,10 @@ void AppController::connectSelected() {
 
 void AppController::connectProfile(const QString& id) {
     selectProfile(id);
-    if (!m_settings.simulationMode && !m_daemonPrivileged) {
+    if (!m_daemonClient.isConnected()) {
+        attemptDaemonReconnect();
+    }
+    if (!m_settings.simulationMode && (!m_daemonClient.isConnected() || !m_daemonPrivileged)) {
         startPrivilegedDaemon(id);
         return;
     }
@@ -997,6 +1342,9 @@ void AppController::disconnectTunnel() {
 }
 
 void AppController::toggleConnection() {
+    if (m_connectionManager->telemetry().state == ipc::TunnelState::Disconnecting) {
+        return;
+    }
     if (m_connectionManager->isConnectedOrBusy()) {
         disconnectTunnel();
     } else {
@@ -1011,40 +1359,57 @@ QVariantMap AppController::importFromText(const QString& rawText, const QString&
         return {{u"ok"_s, false}, {u"error"_s, res.error()}};
     }
     const auto profile = m_profileManager.addProfile(res->config, group);
+    if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
+        return {{u"ok"_s, false}, {u"error"_s, m_profileManager.lastSaveError()}};
+    }
     selectProfile(profile.id);
     showToast(tr("Imported '%1' (%2)").arg(profile.config.name, protocol::versionToTag(profile.config.detectVersion())));
     return {{u"ok"_s, true}, {u"id"_s, profile.id}, {u"name"_s, profile.config.name}};
 }
 
 QVariantMap AppController::importFromFileUrl(const QUrl& fileUrl, const QString& group) {
-    const QString localPath = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    const QString localPath = fileUrlToLocalPath(fileUrl);
     auto res = core::ConfigImporter::importFromFile(localPath);
     if (!res) {
         showToast(res.error(), true);
         return {{u"ok"_s, false}, {u"error"_s, res.error()}};
     }
     const auto profile = m_profileManager.addProfile(res->config, group);
+    if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
+        return {{u"ok"_s, false}, {u"error"_s, m_profileManager.lastSaveError()}};
+    }
     selectProfile(profile.id);
     showToast(tr("Imported '%1' from file").arg(profile.config.name));
     return {{u"ok"_s, true}, {u"id"_s, profile.id}, {u"name"_s, profile.config.name}};
 }
 
-QVariantMap AppController::importFromClipboard() {
+QVariantMap AppController::importFromClipboard(const QString& group) {
     const QClipboard* cb = QGuiApplication::clipboard();
     if (!cb) {
         return {{u"ok"_s, false}, {u"error"_s, tr("Clipboard unavailable")}};
     }
     const QImage img = cb->image();
+    const QString text = cb->text();
     if (!img.isNull()) {
         auto res = core::ConfigImporter::importFromQrImage(img);
         if (res) {
-            const auto profile = m_profileManager.addProfile(res->config);
+            const auto profile = m_profileManager.addProfile(res->config, group);
+            if (!m_profileManager.lastSaveError().isEmpty()) {
+                showToast(m_profileManager.lastSaveError(), true);
+                return {{u"ok"_s, false}, {u"error"_s, m_profileManager.lastSaveError()}};
+            }
             selectProfile(profile.id);
             showToast(tr("Decoded QR from clipboard: '%1'").arg(profile.config.name));
             return {{u"ok"_s, true}, {u"id"_s, profile.id}};
         }
+        if (text.trimmed().isEmpty()) {
+            showToast(res.error(), true);
+            return {{u"ok"_s, false}, {u"error"_s, res.error()}};
+        }
     }
-    return importFromText(cb->text());
+    return importFromText(text, group);
 }
 
 QString AppController::createBlankProfile(const QString& name) {
@@ -1061,6 +1426,10 @@ QString AppController::createBlankProfile(const QString& name) {
     cfg.peer.persistentKeepalive = u"25"_s;
 
     const auto p = m_profileManager.addProfile(cfg);
+    if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
+        return {};
+    }
     selectProfile(p.id);
     showToast(tr("Created '%1'").arg(p.config.name));
     return p.id;
@@ -1068,6 +1437,10 @@ QString AppController::createBlankProfile(const QString& name) {
 
 QString AppController::createSampleLabProfile() {
     const auto p = m_profileManager.createSampleLabProfile();
+    if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
+        return {};
+    }
     selectProfile(p.id);
     showToast(tr("Created sample AWG 3.1 Lab profile"));
     return p.id;
@@ -1080,6 +1453,8 @@ void AppController::deleteProfile(const QString& id) {
     if (m_profileManager.removeProfile(id)) {
         ensureSelectedProfileValid();
         showToast(tr("Profile removed"));
+    } else if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
     }
 }
 
@@ -1089,15 +1464,24 @@ QString AppController::duplicateProfile(const QString& id) {
         showToast(tr("Duplicated '%1'").arg(copy->config.name));
         return copy->id;
     }
+    if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
+    }
     return {};
 }
 
 void AppController::toggleFavorite(const QString& id) {
     m_profileManager.toggleFavorite(id);
+    if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
+    }
 }
 
 void AppController::toggleFailover(const QString& id) {
     m_profileManager.toggleFailoverMember(id);
+    if (!m_profileManager.lastSaveError().isEmpty()) {
+        showToast(m_profileManager.lastSaveError(), true);
+    }
 }
 
 QVariantMap AppController::configToEditorMap(const core::TunnelProfile& profile) {
@@ -1116,11 +1500,13 @@ QVariantMap AppController::configToEditorMap(const core::TunnelProfile& profile)
         {u"derivedPublicKey"_s, derivedPub},
         {u"addresses"_s, c.iface.addresses.join(u", "_s)},
         {u"dns"_s, c.iface.dnsServers.join(u", "_s)},
-        {u"mtu"_s, c.iface.mtu},
+        {u"mtu"_s, QString::number(c.iface.mtu)},
+        {u"listenPort"_s, c.iface.listenPort ? QString::number(*c.iface.listenPort) : QString{}},
+        {u"table"_s, c.iface.table},
         {u"publicKey"_s, c.peer.publicKey},
         {u"presharedKey"_s, c.peer.presharedKey},
         {u"endpointHost"_s, c.peer.endpointHost},
-        {u"endpointPort"_s, static_cast<int>(c.peer.endpointPort)},
+        {u"endpointPort"_s, QString::number(c.peer.endpointPort)},
         {u"allowedIps"_s, c.peer.allowedIps.join(u", "_s)},
         {u"persistentKeepalive"_s, c.peer.persistentKeepalive},
         {u"jc"_s, o.jc ? QString::number(*o.jc) : QString{}},
@@ -1151,29 +1537,86 @@ QVariantMap AppController::configToEditorMap(const core::TunnelProfile& profile)
     };
 }
 
-protocol::TunnelConfig AppController::editorMapToConfig(const QVariantMap& m) {
-    protocol::TunnelConfig c;
+protocol::TunnelConfig AppController::editorMapToConfig(
+    const QVariantMap& m,
+    const protocol::TunnelConfig* base,
+    QStringList* parseErrors) {
+    protocol::TunnelConfig c = base ? *base : protocol::TunnelConfig{};
     c.name = m.value(u"name"_s).toString().trimmed();
     c.iface.privateKey = m.value(u"privateKey"_s).toString().trimmed();
     c.iface.addresses = splitListField(m.value(u"addresses"_s).toString());
     c.iface.dnsServers = splitListField(m.value(u"dns"_s).toString());
-    c.iface.mtu = m.value(u"mtu"_s).toInt();
+
+    const QString mtuStr = m.value(u"mtu"_s).toString().trimmed();
+    if (mtuStr.isEmpty()) {
+        c.iface.mtu = 0;
+        if (parseErrors) {
+            parseErrors->append(u"MTU: value is required (576..65535)"_s);
+        }
+    } else {
+        bool okMtu = false;
+        const int parsedMtu = mtuStr.toInt(&okMtu);
+        if (!okMtu) {
+            c.iface.mtu = 0;
+            if (parseErrors) {
+                parseErrors->append(u"MTU: invalid integer '%1'"_s.arg(mtuStr));
+            }
+        } else {
+            c.iface.mtu = parsedMtu;
+        }
+    }
+
+    if (m.contains(u"listenPort"_s)) {
+        const QString lpStr = m.value(u"listenPort"_s).toString().trimmed();
+        if (lpStr.isEmpty()) {
+            c.iface.listenPort.reset();
+        } else {
+            bool okLp = false;
+            const uint lp = lpStr.toUInt(&okLp);
+            if (!okLp || lp > 65535U) {
+                if (parseErrors) {
+                    parseErrors->append(u"ListenPort: invalid port '%1'"_s.arg(lpStr));
+                }
+            } else {
+                c.iface.listenPort = static_cast<uint16_t>(lp);
+            }
+        }
+    }
+    if (m.contains(u"table"_s)) {
+        c.iface.table = m.value(u"table"_s).toString().trimmed();
+    }
 
     c.peer.publicKey = m.value(u"publicKey"_s).toString().trimmed();
     c.peer.presharedKey = m.value(u"presharedKey"_s).toString().trimmed();
     c.peer.endpointHost = m.value(u"endpointHost"_s).toString().trimmed();
-    c.peer.endpointPort = static_cast<uint16_t>(std::clamp(m.value(u"endpointPort"_s).toInt(), 0, 65535));
+
+    const QString portStr = m.value(u"endpointPort"_s).toString().trimmed();
+    if (portStr.isEmpty()) {
+        c.peer.endpointPort = 0;
+    } else {
+        bool okPort = false;
+        const uint pVal = portStr.toUInt(&okPort);
+        if (!okPort || pVal == 0U || pVal > 65535U) {
+            c.peer.endpointPort = 0;
+            if (parseErrors) {
+                parseErrors->append(u"Endpoint: port must be in 1..65535 (got '%1')"_s.arg(portStr));
+            }
+        } else {
+            c.peer.endpointPort = static_cast<uint16_t>(pVal);
+        }
+    }
+
     c.peer.allowedIps = splitListField(m.value(u"allowedIps"_s).toString());
     c.peer.persistentKeepalive = m.value(u"persistentKeepalive"_s).toString().trimmed();
 
     auto& o = c.iface.obfuscation;
-    o.jc = optUintFromMap(m, u"jc"_s);
-    o.jmin = optUintFromMap(m, u"jmin"_s);
-    o.jmax = optUintFromMap(m, u"jmax"_s);
-    o.s1 = optUintFromMap(m, u"s1"_s);
-    o.s2 = optUintFromMap(m, u"s2"_s);
-    o.s3 = optUintFromMap(m, u"s3"_s);
-    o.s4 = optUintFromMap(m, u"s4"_s);
+    o.jc = optUintFromMap(m, u"jc"_s, u"Jc"_s, parseErrors);
+    o.jmin = optUintFromMap(m, u"jmin"_s, u"Jmin"_s, parseErrors);
+    o.jmax = optUintFromMap(m, u"jmax"_s, u"Jmax"_s, parseErrors);
+    o.s1 = optUintFromMap(m, u"s1"_s, u"S1"_s, parseErrors);
+    o.s2 = optUintFromMap(m, u"s2"_s, u"S2"_s, parseErrors);
+    o.s3 = optUintFromMap(m, u"s3"_s, u"S3"_s, parseErrors);
+    o.s4 = optUintFromMap(m, u"s4"_s, u"S4"_s, parseErrors);
     o.h1 = m.value(u"h1"_s).toString().trimmed();
     o.h2 = m.value(u"h2"_s).toString().trimmed();
     o.h3 = m.value(u"h3"_s).toString().trimmed();
@@ -1196,7 +1639,7 @@ protocol::TunnelConfig AppController::editorMapToConfig(const QVariantMap& m) {
 }
 
 QVariantMap AppController::getProfileEditorData(const QString& id) const {
-    if (auto p = m_profileManager.findById(id)) {
+    if (const auto* p = m_profileManager.findPtrById(id)) {
         return configToEditorMap(*p);
     }
     return {};
@@ -1205,36 +1648,51 @@ QVariantMap AppController::getProfileEditorData(const QString& id) const {
 QVariantMap AppController::saveProfileEditorData(const QString& id, const QVariantMap& data) {
     auto existing = m_profileManager.findById(id);
     if (!existing) {
-        return {{u"ok"_s, false}, {u"error"_s, u"Profile not found"_s}};
+        return {{u"ok"_s, false}, {u"error"_s, tr("Profile not found")}};
     }
-    existing->config = editorMapToConfig(data);
+
+    QStringList parseErrors;
+    existing->config = editorMapToConfig(data, &existing->config, &parseErrors);
+    if (existing->config.name.isEmpty()) {
+        existing->config.name = existing->config.peer.endpointHost.isEmpty()
+            ? tr("Unnamed Tunnel")
+            : existing->config.peer.endpointHost;
+    }
     if (const QString grp = data.value(u"group"_s).toString().trimmed(); !grp.isEmpty()) {
         existing->group = grp;
     }
     existing->notes = data.value(u"notes"_s).toString();
 
     const auto report = existing->config.validate();
+    const bool allValid = report.valid && parseErrors.isEmpty();
     if (auto res = m_profileManager.updateProfile(*existing); !res) {
         showToast(res.error(), true);
         return {{u"ok"_s, false}, {u"error"_s, res.error()}};
     }
-    emit selectedProfileChanged();
-    if (report.valid) {
-        showToast(tr("Saved '%1'").arg(existing->config.name));
-    } else {
+
+    emit selectedProfileMetaChanged();
+    if (!allValid) {
         showToast(tr("Saved with validation warnings/errors"), true);
+    } else if (id == activeProfileId() && isConnected()) {
+        showToast(tr("Saved '%1' — reconnect tunnel to apply changes").arg(existing->config.name));
+    } else {
+        showToast(tr("Saved '%1'").arg(existing->config.name));
     }
-    return {{u"ok"_s, true}, {u"valid"_s, report.valid}};
+    return {{u"ok"_s, true}, {u"valid"_s, allValid}};
 }
 
 QVariantMap AppController::validateEditorData(const QVariantMap& data) const {
-    const auto cfg = editorMapToConfig(data);
+    QStringList parseErrors;
+    const auto cfg = editorMapToConfig(data, nullptr, &parseErrors);
     const auto rep = cfg.validate();
+    QStringList errors = parseErrors;
+    errors.append(rep.errorMessages());
+    errors.removeDuplicates();
     return QVariantMap{
-        {u"valid"_s, rep.valid},
+        {u"valid"_s, rep.valid && parseErrors.isEmpty()},
         {u"versionTag"_s, protocol::versionToTag(rep.detectedVersion)},
         {u"versionDisplay"_s, protocol::versionToDisplay(rep.detectedVersion)},
-        {u"errors"_s, rep.errorMessages()},
+        {u"errors"_s, errors},
         {u"warnings"_s, rep.warningMessages()},
         {u"initBytes"_s, rep.anatomy.initBytes},
         {u"responseBytes"_s, rep.anatomy.responseBytes},
@@ -1327,18 +1785,22 @@ QVariantMap AppController::derivePublicKey(const QString& privateKey) const {
 
 QString AppController::generateRandomKey32() const {
     auto k = crypto::generateRandomKey32B64();
-    return k ? *k : QString{};
+    if (!k) {
+        log::warning(u"Crypto"_s, k.error());
+        return {};
+    }
+    return *k;
 }
 
 QString AppController::exportConfText(const QString& id) const {
-    if (auto p = m_profileManager.findById(id)) {
+    if (const auto* p = m_profileManager.findPtrById(id)) {
         return protocol::serializeWgConf(p->config);
     }
     return {};
 }
 
 QString AppController::exportVpnUri(const QString& id) const {
-    if (auto p = m_profileManager.findById(id)) {
+    if (const auto* p = m_profileManager.findPtrById(id)) {
         if (auto uri = protocol::encodeVpnUri(p->config)) {
             return *uri;
         }
@@ -1347,18 +1809,64 @@ QString AppController::exportVpnUri(const QString& id) const {
 }
 
 QString AppController::exportQrDataUrl(const QString& id, bool asVpnUri) const {
-    const QString payload = asVpnUri ? exportVpnUri(id) : exportConfText(id);
-    if (payload.isEmpty()) {
-        return {};
+    const QVariantMap res = exportQrPayload(id, asVpnUri);
+    return res.value(u"qrDataUrl"_s).toString();
+}
+
+QVariantMap AppController::exportQrPayload(const QString& id, bool asVpnUri) const {
+    const auto* p = m_profileManager.findPtrById(id);
+    if (!p) {
+        return {{u"ok"_s, false}, {u"error"_s, tr("Profile not found")}};
     }
-    auto url = core::QrCodec::encodePngDataUrl(payload, 8, 4);
-    return url ? *url : QString{};
+    QString payload;
+    if (asVpnUri) {
+        auto uri = protocol::encodeVpnUri(p->config);
+        if (!uri) {
+            return {{u"ok"_s, false}, {u"error"_s, uri.error()}};
+        }
+        payload = *uri;
+    } else {
+        payload = protocol::serializeWgConf(p->config);
+    }
+
+    auto singleQr = core::QrCodec::encodePngDataUrl(payload, 8, 4);
+    if (singleQr) {
+        return {
+            {u"ok"_s, true},
+            {u"payload"_s, payload},
+            {u"qrDataUrl"_s, *singleQr},
+            {u"qrPages"_s, QStringList{*singleQr}},
+            {u"error"_s, QString{}},
+        };
+    }
+
+    // Fall back to Amnezia multi-part QR paging when single QR capacity is exceeded
+    if (asVpnUri) {
+        if (auto multi = core::QrCodec::encodeMultiPartDataUrls(p->config, 8, 4, 850);
+            multi && !multi->isEmpty()) {
+            return {
+                {u"ok"_s, true},
+                {u"payload"_s, payload},
+                {u"qrDataUrl"_s, multi->first()},
+                {u"qrPages"_s, *multi},
+                {u"error"_s, QString{}},
+            };
+        }
+    }
+
+    return {
+        {u"ok"_s, false},
+        {u"payload"_s, payload},
+        {u"qrDataUrl"_s, QString{}},
+        {u"qrPages"_s, QStringList{}},
+        {u"error"_s, singleQr.error()},
+    };
 }
 
 bool AppController::exportConfToFile(const QString& id, const QUrl& fileUrl) {
-    auto p = m_profileManager.findById(id);
+    const auto* p = m_profileManager.findPtrById(id);
     if (!p) return false;
-    const QString path = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    const QString path = fileUrlToLocalPath(fileUrl);
     auto res = core::ConfigImporter::exportToConfFile(p->config, path);
     if (!res) {
         showToast(res.error(), true);
@@ -1369,9 +1877,9 @@ bool AppController::exportConfToFile(const QString& id, const QUrl& fileUrl) {
 }
 
 bool AppController::exportQrPngToFile(const QString& id, bool asVpnUri, const QUrl& fileUrl) {
-    auto p = m_profileManager.findById(id);
+    const auto* p = m_profileManager.findPtrById(id);
     if (!p) return false;
-    const QString path = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    const QString path = fileUrlToLocalPath(fileUrl);
     auto res = core::ConfigImporter::exportToQrPngFile(p->config, asVpnUri, path);
     if (!res) {
         showToast(res.error(), true);
@@ -1384,7 +1892,24 @@ bool AppController::exportQrPngToFile(const QString& id, bool asVpnUri, const QU
 void AppController::copyToClipboard(const QString& text, const QString& label) {
     if (QClipboard* cb = QGuiApplication::clipboard()) {
         cb->setText(text);
-        showToast(label);
+        showToast(label.isEmpty() ? tr("Copied") : label);
+    }
+}
+
+void AppController::copySecretToClipboard(const QString& text, const QString& label) {
+    if (text.isEmpty()) {
+        return;
+    }
+    if (QClipboard* cb = QGuiApplication::clipboard()) {
+        auto* mime = new QMimeData();
+        mime->setText(text);
+        // Hint Linux clipboard managers (Klipper, CopyQ, cliphist) not to persist private keys in history
+        mime->setData(u"x-kde-passwordManagerHint"_s, QByteArrayLiteral("secret"));
+        mime->setData(u"application/x-qt-secret"_s, QByteArrayLiteral("1"));
+        cb->setMimeData(mime);
+        m_lastSecretClipboardText = text;
+        m_clipboardClearTimer.start(45000);
+        showToast(label.isEmpty() ? tr("Copied secret (auto-clears in 45s)") : label);
     }
 }
 
@@ -1400,24 +1925,20 @@ bool AppController::addSplitCidr(const QString& cidr) {
         if (m_settings.splitTunnel.mode == ipc::SplitTunnelMode::AllTraffic) {
             m_settings.splitTunnel.mode = ipc::SplitTunnelMode::ExcludeListed;
         }
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
+        commitSplitTunnelChange();
     }
     return true;
 }
 
 void AppController::removeSplitCidr(const QString& cidr) {
     if (m_settings.splitTunnel.cidrs.removeAll(cidr) > 0) {
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
+        commitSplitTunnelChange();
     }
 }
 
 bool AppController::addSplitDomain(const QString& domain) {
     const QString cleaned = domain.trimmed().toLower();
-    if (cleaned.isEmpty() || !cleaned.contains(u'.') || cleaned.contains(u' ')) {
+    if (!isValidDomainName(cleaned)) {
         showToast(tr("Enter a valid domain name (e.g. example.com)"), true);
         return false;
     }
@@ -1426,36 +1947,52 @@ bool AppController::addSplitDomain(const QString& domain) {
         if (m_settings.splitTunnel.mode == ipc::SplitTunnelMode::AllTraffic) {
             m_settings.splitTunnel.mode = ipc::SplitTunnelMode::ExcludeListed;
         }
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
+        commitSplitTunnelChange();
     }
     return true;
 }
 
 void AppController::removeSplitDomain(const QString& domain) {
     if (m_settings.splitTunnel.domains.removeAll(domain) > 0) {
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
+        commitSplitTunnelChange();
+    }
+}
+
+void AppController::updateActiveProcessFlagsInPlace() {
+    bool changed = false;
+    for (QVariant& item : m_activeProcesses) {
+        QVariantMap map = item.toMap();
+        const QString path = map.value(u"path"_s).toString();
+        const bool nowExcluded = m_settings.splitTunnel.excludedApps.contains(path);
+        if (map.value(u"excluded"_s).toBool() != nowExcluded) {
+            map.insert(u"excluded"_s, nowExcluded);
+            item = map;
+            changed = true;
+        }
+    }
+    if (changed) {
+        emit activeProcessesChanged();
     }
 }
 
 bool AppController::addExcludedApp(const QString& executablePath) {
-    const QString norm = sys::normalizeExecutablePath(executablePath);
+    QString norm = sys::normalizeExecutablePath(executablePath);
     if (norm.isEmpty() || !norm.startsWith(u'/')) {
         showToast(tr("Enter an absolute executable path (e.g. /usr/bin/firefox)"), true);
         return false;
+    }
+    // Canonicalize symlink paths (e.g. /usr/bin/firefox -> /usr/lib/firefox/firefox) so ProcessPicker matches
+    const QString canon = QFileInfo(norm).canonicalFilePath();
+    if (!canon.isEmpty() && canon.startsWith(u'/')) {
+        norm = canon;
     }
     if (!m_settings.splitTunnel.excludedApps.contains(norm)) {
         m_settings.splitTunnel.excludedApps.append(norm);
         if (m_settings.splitTunnel.mode == ipc::SplitTunnelMode::AllTraffic) {
             m_settings.splitTunnel.mode = ipc::SplitTunnelMode::ExcludeListed;
         }
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
-        refreshActiveProcesses();
+        commitSplitTunnelChange();
+        updateActiveProcessFlagsInPlace();
         const QString base = QFileInfo(norm).fileName();
         showToast(m_settings.splitTunnel.mode == ipc::SplitTunnelMode::IncludeOnly
                       ? tr("Added app to VPN list: %1").arg(base)
@@ -1465,22 +2002,28 @@ bool AppController::addExcludedApp(const QString& executablePath) {
 }
 
 bool AppController::addExcludedAppUrl(const QUrl& fileUrl) {
-    const QString localPath = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
-    return addExcludedApp(localPath);
+    return addExcludedApp(fileUrlToLocalPath(fileUrl));
 }
 
 void AppController::removeExcludedApp(const QString& executablePath) {
-    if (m_settings.splitTunnel.excludedApps.removeAll(executablePath) > 0) {
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
-        refreshActiveProcesses();
+    const QString norm = sys::normalizeExecutablePath(executablePath);
+    const QString canon = QFileInfo(norm).canonicalFilePath();
+    int removed = m_settings.splitTunnel.excludedApps.removeAll(norm);
+    if (!canon.isEmpty() && canon != norm) {
+        removed += m_settings.splitTunnel.excludedApps.removeAll(canon);
+    }
+    if (removed > 0) {
+        commitSplitTunnelChange();
+        updateActiveProcessFlagsInPlace();
     }
 }
 
 void AppController::toggleExcludedApp(const QString& executablePath) {
     const QString norm = sys::normalizeExecutablePath(executablePath);
-    if (m_settings.splitTunnel.excludedApps.contains(norm)) {
+    const QString canon = QFileInfo(norm).canonicalFilePath();
+    const bool present = m_settings.splitTunnel.excludedApps.contains(norm)
+        || (!canon.isEmpty() && m_settings.splitTunnel.excludedApps.contains(canon));
+    if (present) {
         removeExcludedApp(norm);
     } else {
         (void)addExcludedApp(norm);
@@ -1489,49 +2032,63 @@ void AppController::toggleExcludedApp(const QString& executablePath) {
 
 void AppController::refreshActiveProcesses() {
     const auto groups = sys::scanActiveProcesses(true);
-    QVariantList list;
-    list.reserve(groups.size());
-    for (const auto& g : groups) {
-        list.append(QVariantMap{
-            {u"name"_s, g.displayName},
-            {u"path"_s, g.executablePath},
-            {u"cgroup"_s, g.cgroupPath},
-            {u"count"_s, g.processCount},
-            {u"pid"_s, g.samplePid},
-            {u"excluded"_s, m_settings.splitTunnel.excludedApps.contains(g.executablePath)},
-        });
-    }
-    m_activeProcesses = list;
+    m_activeProcesses = buildActiveProcessesVariant(groups, m_settings.splitTunnel.excludedApps);
     emit activeProcessesChanged();
 }
 
+void AppController::refreshActiveProcessesAsync() {
+    if (m_processScanInFlight) {
+        return;
+    }
+    m_processScanInFlight = true;
+    QPointer<AppController> guard(this);
+    (void)QtConcurrent::run([guard] {
+        auto groups = sys::scanActiveProcesses(true);
+        if (!guard) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            guard,
+            [guard, groups = std::move(groups)] {
+                if (!guard) {
+                    return;
+                }
+                guard->m_processScanInFlight = false;
+                guard->m_activeProcesses = buildActiveProcessesVariant(
+                    groups, guard->m_settings.splitTunnel.excludedApps);
+                emit guard->activeProcessesChanged();
+            },
+            Qt::QueuedConnection);
+    });
+}
+
 bool AppController::addSplitAppCgroup(const QString& cgroupPath) {
-    const QString cleaned = cgroupPath.trimmed();
-    if (cleaned.isEmpty() || cleaned.contains(u'"')) {
+    const QString sanitized = ipc::sanitizeCgroupRelPath(cgroupPath);
+    if (sanitized.isEmpty()) {
         showToast(tr("Enter a valid cgroup v2 slice/unit path"), true);
         return false;
     }
-    if (!m_settings.splitTunnel.appCgroups.contains(cleaned)) {
-        m_settings.splitTunnel.appCgroups.append(cleaned);
+    if (!m_settings.splitTunnel.appCgroups.contains(sanitized)) {
+        m_settings.splitTunnel.appCgroups.append(sanitized);
         if (m_settings.splitTunnel.mode == ipc::SplitTunnelMode::AllTraffic) {
             m_settings.splitTunnel.mode = ipc::SplitTunnelMode::ExcludeListed;
         }
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
+        commitSplitTunnelChange();
     }
     return true;
 }
 
 void AppController::removeSplitAppCgroup(const QString& cgroupPath) {
     if (m_settings.splitTunnel.appCgroups.removeAll(cgroupPath) > 0) {
-        (void)m_settings.save();
-        m_connectionManager->syncSplitTunnel();
-        emit settingsChanged();
+        commitSplitTunnelChange();
     }
 }
 
 void AppController::addLanBypassCidrs() {
+    if (m_settings.splitTunnel.mode == ipc::SplitTunnelMode::IncludeOnly) {
+        showToast(tr("LAN ranges are already kept direct via the LAN bypass toggle in Include Only mode"), true);
+        return;
+    }
     for (const QString& c : {u"10.0.0.0/8"_s, u"172.16.0.0/12"_s, u"192.168.0.0/16"_s}) {
         if (!m_settings.splitTunnel.cidrs.contains(c)) {
             m_settings.splitTunnel.cidrs.append(c);
@@ -1540,19 +2097,29 @@ void AppController::addLanBypassCidrs() {
     if (m_settings.splitTunnel.mode == ipc::SplitTunnelMode::AllTraffic) {
         m_settings.splitTunnel.mode = ipc::SplitTunnelMode::ExcludeListed;
     }
-    (void)m_settings.save();
-    m_connectionManager->syncSplitTunnel();
-    emit settingsChanged();
+    commitSplitTunnelChange();
     showToast(tr("Added RFC1918 private LAN ranges"));
 }
 
 QString AppController::previewNftablesScript() const {
     daemon::FirewallContext ctx;
     ctx.tunnelInterface = m_settings.interfaceName;
-    if (auto p = m_profileManager.findById(m_selectedProfileId)) {
-        ctx.endpointIp = p->config.peer.endpointHost;
+    const QString targetId = isConnected() && !activeProfileId().isEmpty()
+        ? activeProfileId()
+        : m_selectedProfileId;
+    if (const auto* p = m_profileManager.findPtrById(targetId)) {
+        QHostAddress epIp;
+        if (epIp.setAddress(p->config.peer.endpointHost.trimmed())) {
+            ctx.endpointIp = epIp.toString();
+        }
         ctx.endpointPort = p->config.peer.endpointPort;
         ctx.dnsServers = p->config.iface.dnsServers;
+        for (const QString& addr : p->config.iface.addresses) {
+            if (auto parsed = net::parsePrefix(addr); parsed && parsed->family == net::IpFamily::IPv6) {
+                ctx.tunnelHasIpv6 = true;
+                break;
+            }
+        }
     }
     ctx.splitMode = m_settings.splitTunnel.mode;
     ctx.bypassLan = m_settings.splitTunnel.bypassLan;
@@ -1564,7 +2131,7 @@ QString AppController::previewNftablesScript() const {
     ctx.appCgroups = m_settings.splitTunnel.appCgroups;
     ctx.hasProcessSplitCgroup = (ctx.splitMode != ipc::SplitTunnelMode::AllTraffic)
         && !m_settings.splitTunnel.excludedApps.isEmpty();
-    ctx.tunnelConnected = true;
+    ctx.tunnelConnected = isConnected() || !m_settings.killSwitch.strictMode;
     return daemon::FirewallManager::buildNftRuleset(m_settings.killSwitch, ctx);
 }
 
@@ -1590,7 +2157,9 @@ void AppController::sortOrPingFastest() {
         }
     }
     if (hasAnyMeasured) {
-        m_profileModel->sortByLatency();
+        const bool next = !m_profileModel->sortByPing();
+        m_profileModel->setSortByPing(next);
+        m_allProfilesModel->setSortByPing(next);
     } else if (!m_benchmarkRunning && !m_profileManager.profiles().isEmpty()) {
         m_sortAfterBenchmark = true;
         benchmarkProfiles();
@@ -1608,14 +2177,38 @@ void AppController::checkPublicIp() {
     m_diagnosticsManager->checkPublicIpAndDns();
 }
 
-QVariantMap AppController::unlockVault(const QString& passphrase) {
+QVariantMap AppController::unlockVault(const QString& passphrase, bool showToastOnError) {
     auto res = m_profileManager.unlock(passphrase);
+    if (!res) {
+        if (showToastOnError) {
+            showToast(res.error(), true);
+        }
+        return {{u"ok"_s, false}, {u"error"_s, res.error()}};
+    }
+    ensureSelectedProfileValid();
+    emit selectedProfileIdChanged();
+    emit selectedProfileMetaChanged();
+    emit selectedProfileChanged();
+    showToast(tr("Vault unlocked"));
+    return {{u"ok"_s, true}};
+}
+
+void AppController::lockVault() {
+    if (m_profileManager.lock()) {
+        emit vaultStateChanged();
+        showToast(tr("Vault locked"));
+    }
+}
+
+QVariantMap AppController::backupAndResetCorruptedVault() {
+    auto res = m_profileManager.backupAndResetVault();
     if (!res) {
         showToast(res.error(), true);
         return {{u"ok"_s, false}, {u"error"_s, res.error()}};
     }
     ensureSelectedProfileValid();
-    showToast(tr("Vault unlocked"));
+    emit vaultStateChanged();
+    showToast(tr("Backed up unreadable vault to vault.lthv.bak and created a fresh vault"));
     return {{u"ok"_s, true}};
 }
 
@@ -1640,7 +2233,7 @@ QVariantMap AppController::clearVaultPassphrase() {
 }
 
 QVariantMap AppController::exportVaultBackup(const QUrl& fileUrl, const QString& passphrase) {
-    const QString path = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    const QString path = fileUrlToLocalPath(fileUrl);
     auto res = m_profileManager.exportEncryptedBackup(path, passphrase);
     if (!res) {
         showToast(res.error(), true);
@@ -1651,7 +2244,7 @@ QVariantMap AppController::exportVaultBackup(const QUrl& fileUrl, const QString&
 }
 
 QVariantMap AppController::importVaultBackup(const QUrl& fileUrl, const QString& passphrase) {
-    const QString path = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    const QString path = fileUrlToLocalPath(fileUrl);
     auto res = m_profileManager.importEncryptedBackup(path, passphrase);
     if (!res) {
         showToast(res.error(), true);
@@ -1666,7 +2259,7 @@ void AppController::copyLogsToClipboard() {
 }
 
 bool AppController::exportLogsToFile(const QUrl& fileUrl) {
-    const QString path = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    const QString path = fileUrlToLocalPath(fileUrl);
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
         showToast(tr("Failed to write logs to %1").arg(path), true);

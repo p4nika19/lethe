@@ -7,7 +7,11 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QTemporaryDir>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <gtest/gtest.h>
 
@@ -29,7 +33,15 @@ TEST(IpcDaemon, EndToEndLifecycleHandshakeTelemetryAndTeardown) {
 
     lethe::daemon::TunnelDaemon daemon;
     lethe::daemon::DaemonIpcServer server(&daemon);
-    ASSERT_TRUE(server.start(sockPath).has_value());
+    const auto startRes = server.start(sockPath);
+    ASSERT_TRUE(startRes.has_value()) << startRes.error().toStdString();
+
+    struct stat sockSt {};
+    ASSERT_EQ(::lstat(QFile::encodeName(sockPath).constData(), &sockSt), 0);
+    EXPECT_TRUE(S_ISSOCK(sockSt.st_mode));
+    if (::geteuid() != 0) {
+        EXPECT_EQ(sockSt.st_mode & 0777U, 0600U);
+    }
 
     lethe::core::DaemonClient client;
     ASSERT_TRUE(client.connectToSocket(sockPath, 2000));
@@ -102,6 +114,19 @@ TEST(IpcDaemon, EndToEndLifecycleHandshakeTelemetryAndTeardown) {
     ASSERT_TRUE(deact.has_value());
     EXPECT_EQ(lethe::ipc::TelemetrySnapshot::fromJson(*deact).state,
               lethe::ipc::TunnelState::Disconnected);
+
+    // Invalid interfaceName must be rejected by daemon activate validation
+    lethe::ipc::ActivateRequest badReq = req;
+    badReq.interfaceName = u"../bad;if"_s;
+    EXPECT_FALSE(client.sendCommandSync(u"activate"_s, badReq.toJson()).has_value());
+
+    // Negative rxBytes/txBytes in malformed JSON must clamp safely to 0
+    QJsonObject badSnapJson;
+    badSnapJson.insert(u"rxBytes"_s, -500);
+    badSnapJson.insert(u"txBytes"_s, -1);
+    const auto clamped = lethe::ipc::TelemetrySnapshot::fromJson(badSnapJson);
+    EXPECT_EQ(clamped.rxBytes, 0ULL);
+    EXPECT_EQ(clamped.txBytes, 0ULL);
 
     server.stop();
 }

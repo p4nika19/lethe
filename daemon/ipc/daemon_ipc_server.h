@@ -8,7 +8,9 @@
 #include <QObject>
 #include <QString>
 
+#include <cstdint>
 #include <expected>
+#include <optional>
 
 namespace lethe::daemon {
 
@@ -32,12 +34,13 @@ private:
     void handleCommand(QLocalSocket* client, const QJsonObject& msg);
     void sendJson(QLocalSocket* client, const QJsonObject& msg);
     void broadcastEvent(const QString& eventName, const QJsonObject& payload);
-    bool authorizePeer(QLocalSocket* socket) const;
+    std::optional<uint32_t> authorizePeer(QLocalSocket* socket) const;
 
     TunnelDaemon* m_daemon = nullptr;
     QLocalServer m_server;
     QString m_socketPath;
     QHash<QLocalSocket*, QByteArray> m_buffers;
+    QHash<QLocalSocket*, uint32_t> m_peerUids;
 };
 
 } // namespace lethe::daemon

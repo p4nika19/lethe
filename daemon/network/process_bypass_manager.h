@@ -2,11 +2,14 @@
 
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
 
+#include <cstdint>
 #include <expected>
+#include <optional>
 
 namespace lethe::daemon {
 
@@ -21,23 +24,27 @@ public:
     ~ProcessBypassManager() override;
 
     static bool isCgroupV2Available();
+    static void recoverStaleCgroup();
 
-    std::expected<void, QString> start(const QStringList& targetExecutables);
-    void updateExecutables(const QStringList& targetExecutables);
+    std::expected<void, QString> start(
+        const QStringList& targetExecutables,
+        std::optional<uint32_t> ownerUid = std::nullopt);
     void stop();
 
     bool isActive() const { return m_active; }
-    int matchedPidCount() const { return static_cast<int>(m_originalCgroups.size()); }
 
 private slots:
     void scanAndAssign();
 
 private:
     bool ensureCgroupExists() const;
-    bool writePidToCgroup(qint64 pid, const QString& cgroupProcsPath) const;
-    void restorePidToOriginalCgroup(qint64 pid, const QString& originalRelCgroup) const;
+    static bool writePidToCgroup(qint64 pid, const QString& cgroupProcsPath);
+    static bool restorePidToOriginalCgroup(qint64 pid, const QString& originalRelCgroup);
+    static QSet<qint64> readCurrentCgroupPids();
 
     QStringList m_targetExecutables;
+    QSet<QString> m_canonicalTargets;
+    std::optional<uint32_t> m_ownerUid;
     // Maps moved PID -> its original relative cgroup v2 path (without leading '/')
     QHash<qint64, QString> m_originalCgroups;
     QTimer m_timer;

@@ -31,12 +31,14 @@ class AppController final : public QObject {
 
     // Models
     Q_PROPERTY(ProfileListModel* profileModel READ profileModel CONSTANT)
+    Q_PROPERTY(ProfileListModel* allProfilesModel READ allProfilesModel CONSTANT)
     Q_PROPERTY(LogListModel* logModel READ logModel CONSTANT)
 
     // Theme & UI state
     Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
-    Q_PROPERTY(QString theme READ theme WRITE setTheme NOTIFY settingsChanged)
-    Q_PROPERTY(bool darkMode READ darkMode NOTIFY settingsChanged)
+    Q_PROPERTY(QString uiFontFamily READ uiFontFamily CONSTANT)
+    Q_PROPERTY(QString theme READ theme WRITE setTheme NOTIFY appearanceChanged)
+    Q_PROPERTY(bool darkMode READ darkMode NOTIFY appearanceChanged)
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY languageChanged)
     Q_PROPERTY(int languageIndex READ languageIndex NOTIFY languageChanged)
     Q_PROPERTY(QString daemonModeLabel READ daemonModeLabel NOTIFY daemonStateChanged)
@@ -47,25 +49,38 @@ class AppController final : public QObject {
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
     Q_PROPERTY(bool toastIsError READ toastIsError NOTIFY toastChanged)
 
-    // Selected profile & connection telemetry
-    Q_PROPERTY(QString selectedProfileId READ selectedProfileId WRITE selectProfile NOTIFY selectedProfileChanged)
-    Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY selectedProfileChanged)
-    Q_PROPERTY(QString selectedProfileEndpoint READ selectedProfileEndpoint NOTIFY selectedProfileChanged)
-    Q_PROPERTY(QString selectedProfileVersion READ selectedProfileVersion NOTIFY selectedProfileChanged)
-    Q_PROPERTY(QString selectedProfileIp READ selectedProfileIp NOTIFY selectedProfileChanged)
-    Q_PROPERTY(QString selectedProfileObfSummary READ selectedProfileObfSummary NOTIFY selectedProfileChanged)
-    Q_PROPERTY(QString selectedProfileDns READ selectedProfileDns NOTIFY selectedProfileChanged)
-    Q_PROPERTY(int selectedProfileMtu READ selectedProfileMtu NOTIFY selectedProfileChanged)
-    Q_PROPERTY(int selectedProfilePingMs READ selectedProfilePingMs NOTIFY selectedProfileChanged)
+    // Selected profile metadata (split ID switch vs metadata/ping updates so editors don't lose drafts)
+    Q_PROPERTY(QString selectedProfileId READ selectedProfileId WRITE selectProfile NOTIFY selectedProfileIdChanged)
+    Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(QString selectedProfileEndpoint READ selectedProfileEndpoint NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(QString selectedProfileVersion READ selectedProfileVersion NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(QString selectedProfileIp READ selectedProfileIp NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(QString selectedProfileObfSummary READ selectedProfileObfSummary NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(QString selectedProfileDns READ selectedProfileDns NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(int selectedProfileMtu READ selectedProfileMtu NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(int selectedProfilePingMs READ selectedProfilePingMs NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(bool selectedProfileFavorite READ selectedProfileFavorite NOTIFY selectedProfileMetaChanged)
+    Q_PROPERTY(bool selectedProfileFailover READ selectedProfileFailover NOTIFY selectedProfileMetaChanged)
 
-    Q_PROPERTY(int connectionState READ connectionState NOTIFY telemetryChanged)
-    Q_PROPERTY(QString connectionStateText READ connectionStateText NOTIFY telemetryChanged)
-    Q_PROPERTY(bool isConnected READ isConnected NOTIFY telemetryChanged)
-    Q_PROPERTY(bool isBusy READ isBusy NOTIFY telemetryChanged)
-    Q_PROPERTY(QString activeProfileId READ activeProfileId NOTIFY telemetryChanged)
-    Q_PROPERTY(QString activeProfileName READ activeProfileName NOTIFY telemetryChanged)
-    Q_PROPERTY(QString activeBackendName READ activeBackendName NOTIFY telemetryChanged)
-    Q_PROPERTY(QString activeInterfaceName READ activeInterfaceName NOTIFY telemetryChanged)
+    // Connection state (low-frequency transitions)
+    Q_PROPERTY(int connectionState READ connectionState NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString connectionStateText READ connectionStateText NOTIFY connectionStateChanged)
+    Q_PROPERTY(bool isConnected READ isConnected NOTIFY connectionStateChanged)
+    Q_PROPERTY(bool isBusy READ isBusy NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeProfileId READ activeProfileId NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeProfileName READ activeProfileName NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeProfileVersion READ activeProfileVersion NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeProfileEndpoint READ activeProfileEndpoint NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeProfileIp READ activeProfileIp NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeProfileDns READ activeProfileDns NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeProfileObfSummary READ activeProfileObfSummary NOTIFY connectionStateChanged)
+    Q_PROPERTY(int activeProfileMtu READ activeProfileMtu NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeBackendName READ activeBackendName NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString activeInterfaceName READ activeInterfaceName NOTIFY connectionStateChanged)
+    Q_PROPERTY(bool killSwitchArmed READ killSwitchArmed NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY connectionStateChanged)
+
+    // Live 1 Hz telemetry counters
     Q_PROPERTY(QString rxRateText READ rxRateText NOTIFY telemetryChanged)
     Q_PROPERTY(QString txRateText READ txRateText NOTIFY telemetryChanged)
     Q_PROPERTY(QString rxTotalText READ rxTotalText NOTIFY telemetryChanged)
@@ -74,18 +89,17 @@ class AppController final : public QObject {
     Q_PROPERTY(QString peakTxText READ peakTxText NOTIFY telemetryChanged)
     Q_PROPERTY(QString uptimeText READ uptimeText NOTIFY telemetryChanged)
     Q_PROPERTY(QString handshakeAgeText READ handshakeAgeText NOTIFY telemetryChanged)
-    Q_PROPERTY(bool killSwitchArmed READ killSwitchArmed NOTIFY telemetryChanged)
-    Q_PROPERTY(QString lastError READ lastError NOTIFY telemetryChanged)
 
     // Traffic graph series
     Q_PROPERTY(QVariantList rxHistory READ rxHistory NOTIFY trafficHistoryChanged)
     Q_PROPERTY(QVariantList txHistory READ txHistory NOTIFY trafficHistoryChanged)
     Q_PROPERTY(double maxHistoryRate READ maxHistoryRate NOTIFY trafficHistoryChanged)
+    Q_PROPERTY(QString maxHistoryRateText READ maxHistoryRateText NOTIFY trafficHistoryChanged)
 
     // Settings
     Q_PROPERTY(QString interfaceName READ interfaceName WRITE setInterfaceName NOTIFY settingsChanged)
     Q_PROPERTY(bool simulationMode READ simulationMode WRITE setSimulationMode NOTIFY settingsChanged)
-    Q_PROPERTY(bool useBitsPerSecond READ useBitsPerSecond WRITE setUseBitsPerSecond NOTIFY settingsChanged)
+    Q_PROPERTY(bool useBitsPerSecond READ useBitsPerSecond WRITE setUseBitsPerSecond NOTIFY appearanceChanged)
     Q_PROPERTY(bool autoReconnect READ autoReconnect WRITE setAutoReconnect NOTIFY settingsChanged)
     Q_PROPERTY(bool failoverEnabled READ failoverEnabled WRITE setFailoverEnabled NOTIFY settingsChanged)
     Q_PROPERTY(bool handshakeWatchdog READ handshakeWatchdog WRITE setHandshakeWatchdog NOTIFY settingsChanged)
@@ -95,23 +109,24 @@ class AppController final : public QObject {
     Q_PROPERTY(bool connectOnLaunch READ connectOnLaunch WRITE setConnectOnLaunch NOTIFY settingsChanged)
 
     // Kill Switch & Split Tunnel
-    Q_PROPERTY(bool killSwitchEnabled READ killSwitchEnabled WRITE setKillSwitchEnabled NOTIFY settingsChanged)
-    Q_PROPERTY(bool killSwitchStrict READ killSwitchStrict WRITE setKillSwitchStrict NOTIFY settingsChanged)
-    Q_PROPERTY(bool killSwitchAllowLan READ killSwitchAllowLan WRITE setKillSwitchAllowLan NOTIFY settingsChanged)
-    Q_PROPERTY(bool killSwitchBlockIpv6 READ killSwitchBlockIpv6 WRITE setKillSwitchBlockIpv6 NOTIFY settingsChanged)
-    Q_PROPERTY(bool killSwitchBlockDns READ killSwitchBlockDns WRITE setKillSwitchBlockDns NOTIFY settingsChanged)
+    Q_PROPERTY(bool killSwitchEnabled READ killSwitchEnabled WRITE setKillSwitchEnabled NOTIFY splitFirewallChanged)
+    Q_PROPERTY(bool killSwitchStrict READ killSwitchStrict WRITE setKillSwitchStrict NOTIFY splitFirewallChanged)
+    Q_PROPERTY(bool killSwitchAllowLan READ killSwitchAllowLan WRITE setKillSwitchAllowLan NOTIFY splitFirewallChanged)
+    Q_PROPERTY(bool killSwitchBlockIpv6 READ killSwitchBlockIpv6 WRITE setKillSwitchBlockIpv6 NOTIFY splitFirewallChanged)
+    Q_PROPERTY(bool killSwitchBlockDns READ killSwitchBlockDns WRITE setKillSwitchBlockDns NOTIFY splitFirewallChanged)
 
-    Q_PROPERTY(int splitMode READ splitMode WRITE setSplitMode NOTIFY settingsChanged)
-    Q_PROPERTY(QStringList splitCidrs READ splitCidrs NOTIFY settingsChanged)
-    Q_PROPERTY(QStringList splitDomains READ splitDomains NOTIFY settingsChanged)
-    Q_PROPERTY(QStringList splitExcludedApps READ splitExcludedApps NOTIFY settingsChanged)
-    Q_PROPERTY(QStringList splitAppCgroups READ splitAppCgroups NOTIFY settingsChanged)
-    Q_PROPERTY(bool splitBypassLan READ splitBypassLan WRITE setSplitBypassLan NOTIFY settingsChanged)
+    Q_PROPERTY(int splitMode READ splitMode WRITE setSplitMode NOTIFY splitFirewallChanged)
+    Q_PROPERTY(QStringList splitCidrs READ splitCidrs NOTIFY splitFirewallChanged)
+    Q_PROPERTY(QStringList splitDomains READ splitDomains NOTIFY splitFirewallChanged)
+    Q_PROPERTY(QStringList splitExcludedApps READ splitExcludedApps NOTIFY splitFirewallChanged)
+    Q_PROPERTY(QStringList splitAppCgroups READ splitAppCgroups NOTIFY splitFirewallChanged)
+    Q_PROPERTY(bool splitBypassLan READ splitBypassLan WRITE setSplitBypassLan NOTIFY splitFirewallChanged)
     Q_PROPERTY(QVariantList activeProcesses READ activeProcesses NOTIFY activeProcessesChanged)
 
     // Vault security
     Q_PROPERTY(bool vaultLocked READ vaultLocked NOTIFY vaultStateChanged)
     Q_PROPERTY(bool vaultPassphraseProtected READ vaultPassphraseProtected NOTIFY vaultStateChanged)
+    Q_PROPERTY(QString vaultLoadError READ vaultLoadError NOTIFY vaultStateChanged)
 
     // Diagnostics
     Q_PROPERTY(QVariantList doctorChecks READ doctorChecks NOTIFY diagnosticsChanged)
@@ -131,11 +146,13 @@ public:
     void attachQmlEngine(QQmlEngine* engine);
 
     ProfileListModel* profileModel() { return m_profileModel.get(); }
+    ProfileListModel* allProfilesModel() { return m_allProfilesModel.get(); }
     LogListModel* logModel() { return m_logModel.get(); }
     core::ProfileManager* profileManager() { return &m_profileManager; }
     core::ConnectionManager* connectionManager() { return m_connectionManager.get(); }
 
     QString appVersion() const;
+    QString uiFontFamily() const;
     QString theme() const { return m_settings.theme; }
     void setTheme(const QString& theme);
     bool darkMode() const { return m_settings.theme != QStringLiteral("light"); }
@@ -154,6 +171,7 @@ public:
     void setTrayAvailable(bool available);
     QString toastMessage() const { return m_toastMessage; }
     bool toastIsError() const { return m_toastIsError; }
+    Q_INVOKABLE void dismissToast();
 
     QString selectedProfileId() const { return m_selectedProfileId; }
     Q_INVOKABLE void selectProfile(const QString& id);
@@ -165,6 +183,8 @@ public:
     QString selectedProfileDns() const;
     int selectedProfileMtu() const;
     int selectedProfilePingMs() const;
+    bool selectedProfileFavorite() const;
+    bool selectedProfileFailover() const;
 
     int connectionState() const;
     QString connectionStateText() const;
@@ -172,6 +192,12 @@ public:
     bool isBusy() const;
     QString activeProfileId() const;
     QString activeProfileName() const;
+    QString activeProfileVersion() const;
+    QString activeProfileEndpoint() const;
+    QString activeProfileIp() const;
+    QString activeProfileDns() const;
+    QString activeProfileObfSummary() const;
+    int activeProfileMtu() const;
     QString activeBackendName() const;
     QString activeInterfaceName() const;
     QString rxRateText() const;
@@ -188,6 +214,7 @@ public:
     QVariantList rxHistory() const;
     QVariantList txHistory() const;
     double maxHistoryRate() const;
+    QString maxHistoryRateText() const;
 
     // Settings accessors
     QString interfaceName() const { return m_settings.interfaceName; }
@@ -235,14 +262,15 @@ public:
 
     bool vaultLocked() const { return m_profileManager.isLocked(); }
     bool vaultPassphraseProtected() const { return m_profileManager.isPassphraseProtected(); }
+    QString vaultLoadError() const { return m_profileManager.loadError(); }
 
     QVariantList doctorChecks() const { return m_doctorChecks; }
     bool benchmarkRunning() const { return m_benchmarkRunning; }
     int benchmarkCompleted() const { return m_benchmarkCompleted; }
     int benchmarkTotal() const { return m_benchmarkTotal; }
     bool probeRunning() const { return m_probeRunning; }
-    QString publicIp() const { return m_publicIp; }
-    QString dnsProbeText() const { return m_dnsProbeText; }
+    QString publicIp() const;
+    QString dnsProbeText() const;
     QVariantList obfuscationPresets() const;
 
     // Actions callable from QML
@@ -254,7 +282,7 @@ public:
 
     Q_INVOKABLE QVariantMap importFromText(const QString& rawText, const QString& group = QStringLiteral("Default"));
     Q_INVOKABLE QVariantMap importFromFileUrl(const QUrl& fileUrl, const QString& group = QStringLiteral("Default"));
-    Q_INVOKABLE QVariantMap importFromClipboard();
+    Q_INVOKABLE QVariantMap importFromClipboard(const QString& group = QStringLiteral("Default"));
     Q_INVOKABLE QString createBlankProfile(const QString& name);
     Q_INVOKABLE QString createSampleLabProfile();
     Q_INVOKABLE void deleteProfile(const QString& id);
@@ -276,9 +304,11 @@ public:
     Q_INVOKABLE QString exportConfText(const QString& id) const;
     Q_INVOKABLE QString exportVpnUri(const QString& id) const;
     Q_INVOKABLE QString exportQrDataUrl(const QString& id, bool asVpnUri) const;
+    Q_INVOKABLE QVariantMap exportQrPayload(const QString& id, bool asVpnUri) const;
     Q_INVOKABLE bool exportConfToFile(const QString& id, const QUrl& fileUrl);
     Q_INVOKABLE bool exportQrPngToFile(const QString& id, bool asVpnUri, const QUrl& fileUrl);
-    Q_INVOKABLE void copyToClipboard(const QString& text, const QString& label = QStringLiteral("Copied"));
+    Q_INVOKABLE void copyToClipboard(const QString& text, const QString& label = {});
+    Q_INVOKABLE void copySecretToClipboard(const QString& text, const QString& label = {});
 
     Q_INVOKABLE bool addSplitCidr(const QString& cidr);
     Q_INVOKABLE void removeSplitCidr(const QString& cidr);
@@ -289,6 +319,7 @@ public:
     Q_INVOKABLE void removeExcludedApp(const QString& executablePath);
     Q_INVOKABLE void toggleExcludedApp(const QString& executablePath);
     Q_INVOKABLE void refreshActiveProcesses();
+    Q_INVOKABLE void refreshActiveProcessesAsync();
     Q_INVOKABLE bool addSplitAppCgroup(const QString& cgroupPath);
     Q_INVOKABLE void removeSplitAppCgroup(const QString& cgroupPath);
     Q_INVOKABLE void addLanBypassCidrs();
@@ -300,7 +331,9 @@ public:
     Q_INVOKABLE void checkPublicIp();
     Q_INVOKABLE void probeSingleProfile(const QString& id);
 
-    Q_INVOKABLE QVariantMap unlockVault(const QString& passphrase);
+    Q_INVOKABLE QVariantMap unlockVault(const QString& passphrase, bool showToastOnError = true);
+    Q_INVOKABLE void lockVault();
+    Q_INVOKABLE QVariantMap backupAndResetCorruptedVault();
     Q_INVOKABLE QVariantMap setVaultPassphrase(const QString& passphrase);
     Q_INVOKABLE QVariantMap clearVaultPassphrase();
     Q_INVOKABLE QVariantMap exportVaultBackup(const QUrl& fileUrl, const QString& passphrase);
@@ -313,10 +346,15 @@ public:
 
 signals:
     void settingsChanged();
+    void appearanceChanged();
+    void splitFirewallChanged();
     void languageChanged();
     void daemonStateChanged();
     void toastChanged();
     void selectedProfileChanged();
+    void selectedProfileIdChanged();
+    void selectedProfileMetaChanged();
+    void connectionStateChanged();
     void telemetryChanged();
     void trafficHistoryChanged();
     void vaultStateChanged();
@@ -324,33 +362,50 @@ signals:
     void activeProcessesChanged();
 
 private:
-    static protocol::TunnelConfig editorMapToConfig(const QVariantMap& map);
+    static protocol::TunnelConfig editorMapToConfig(
+        const QVariantMap& map,
+        const protocol::TunnelConfig* base = nullptr,
+        QStringList* parseErrors = nullptr);
     static QVariantMap configToEditorMap(const core::TunnelProfile& profile);
     static QString locateLethedBinary();
+    static QString fileUrlToLocalPath(const QUrl& url);
     QString formatRate(double bytesPerSec) const;
-    static QString formatBytes(quint64 bytes);
+    QString formatBytes(quint64 bytes) const;
+    QString obfSummaryForProfile(const core::TunnelProfile* p) const;
+    void saveSettingsAndWarn();
+    void commitSplitTunnelChange();
+    void updateActiveProcessFlagsInPlace();
+    void detachPkexecProcess(bool terminateFirst);
     void ensureSelectedProfileValid();
     void setupDaemonConnection(bool headless);
-    void refreshDaemonPrivileges();
+    void attemptDaemonReconnect();
+    void refreshDaemonPrivileges(bool connectAfterIfRequested = false);
     void updateAutostartDesktopFile(bool enabled);
     void applyLanguage(const QString& langCode);
     void rebuildDoctorChecks(const ipc::DoctorReport& report);
+    void rebuildTrafficHistoryCache();
 
     core::AppSettings m_settings;
     QQmlEngine* m_qmlEngine = nullptr;
     QTranslator m_translator;
     bool m_translatorInstalled = false;
+    bool m_headless = false;
+    bool m_pendingAutoConnectOnLaunch = false;
     ipc::DoctorReport m_lastDoctorReport;
     enum class DaemonMode { Offline, System, User, Embedded, EmbeddedHeadless };
     DaemonMode m_daemonMode = DaemonMode::Offline;
     bool m_daemonPrivileged = false;
     bool m_elevatingDaemon = false;
+    bool m_switchingDaemonSocket = false;
     bool m_trayAvailable = false;
     QString m_pendingConnectProfileId;
     QTimer m_elevationPollTimer;
+    QTimer m_daemonReconnectTimer;
     int m_elevationPollAttempts = 0;
+    int m_daemonReconnectAttempts = 0;
     std::unique_ptr<QProcess> m_pkexecProcess;
     QVariantList m_activeProcesses;
+    bool m_processScanInFlight = false;
     core::ProfileManager m_profileManager;
     core::DaemonClient m_daemonClient;
     std::unique_ptr<core::ConnectionManager> m_connectionManager;
@@ -360,6 +415,7 @@ private:
     std::unique_ptr<daemon::DaemonIpcServer> m_embeddedServer;
 
     std::unique_ptr<ProfileListModel> m_profileModel;
+    std::unique_ptr<ProfileListModel> m_allProfilesModel;
     std::unique_ptr<LogListModel> m_logModel;
 
     QString m_selectedProfileId;
@@ -367,6 +423,12 @@ private:
     bool m_toastIsError = false;
     QTimer m_toastTimer;
     QTimer m_clockTimer;
+    QTimer m_clipboardClearTimer;
+    QString m_lastSecretClipboardText;
+
+    QVariantList m_cachedRxHistory;
+    QVariantList m_cachedTxHistory;
+    double m_cachedMaxHistoryRate = 1024.0;
 
     QVariantList m_doctorChecks;
     bool m_benchmarkRunning = false;
@@ -374,8 +436,6 @@ private:
     int m_benchmarkCompleted = 0;
     int m_benchmarkTotal = 0;
     bool m_probeRunning = false;
-    QString m_publicIp = QStringLiteral("—");
-    QString m_dnsProbeText = QStringLiteral("Not tested");
 };
 
 } // namespace ui

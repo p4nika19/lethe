@@ -5,16 +5,24 @@
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
-#include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDBusMetaType>
-#include <QDBusReply>
+#include <QDBusVariant>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
 
 #include <arpa/inet.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <array>
 
 namespace lethe::daemon {
 
@@ -96,9 +104,10 @@ constexpr auto kResolvePath = "/org/freedesktop/resolve1";
 constexpr auto kResolveManagerIface = "org.freedesktop.resolve1.Manager";
 constexpr auto kResolvConfPath = "/etc/resolv.conf";
 constexpr auto kResolvBackupPath = "/run/lethed/resolv.conf.bak";
+constexpr auto kSymlinkBackupPrefix = "LETHE_SYMLINK:";
 
 void registerDbusTypes() {
-    static const bool registered = []() {
+    static const bool registered = [] {
         qDBusRegisterMetaType<ResolvedDnsEntry>();
         qDBusRegisterMetaType<QList<ResolvedDnsEntry>>();
         qDBusRegisterMetaType<ResolvedDomainEntry>();
@@ -110,11 +119,130 @@ void registerDbusTypes() {
     Q_UNUSED(registered);
 }
 
+QDBusMessage callResolvedMethod(const QString& method, const QVariantList& args = {}) {
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromLatin1(kResolveService),
+        QString::fromLatin1(kResolvePath),
+        QString::fromLatin1(kResolveManagerIface),
+        method);
+    if (!args.isEmpty()) {
+        msg.setArguments(args);
+    }
+    return QDBusConnection::systemBus().call(msg, QDBus::Block, 3000);
+}
+
+std::expected<void, QString> atomicWriteFile(const char* targetPath, const QByteArray& content, mode_t mode) {
+    const QFileInfo fi(QString::fromLatin1(targetPath));
+    QByteArray tmpl = QFile::encodeName(fi.absolutePath() + u"/.lethe-resolv.XXXXXX"_s);
+    const int fd = ::mkstemp(tmpl.data());
+    if (fd < 0) {
+        return std::unexpected(u"Failed to create temp resolv.conf: %1"_s.arg(
+            QString::fromLocal8Bit(std::strerror(errno))));
+    }
+    (void)::fchmod(fd, mode);
+
+    qsizetype written = 0;
+    while (written < content.size()) {
+        const ssize_t n = ::write(fd, content.constData() + written,
+                                  static_cast<size_t>(content.size() - written));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int err = errno;
+            ::close(fd);
+            ::unlink(tmpl.constData());
+            return std::unexpected(u"Failed writing temp resolv.conf: %1"_s.arg(
+                QString::fromLocal8Bit(std::strerror(err))));
+        }
+        written += n;
+    }
+    (void)::fsync(fd);
+    ::close(fd);
+
+    if (::rename(tmpl.constData(), targetPath) != 0) {
+        const int err = errno;
+        ::unlink(tmpl.constData());
+        return std::unexpected(u"Failed replacing %1: %2"_s.arg(
+            QString::fromLatin1(targetPath), QString::fromLocal8Bit(std::strerror(err))));
+    }
+    return {};
+}
+
+std::expected<void, QString> atomicRestoreSymlink(const char* targetPath, const QByteArray& linkTarget) {
+    const QFileInfo fi(QString::fromLatin1(targetPath));
+    const QByteArray tmpLink = QFile::encodeName(
+        fi.absolutePath() + u"/.lethe-resolv-link.%1"_s.arg(::getpid()));
+    ::unlink(tmpLink.constData());
+    if (::symlink(linkTarget.constData(), tmpLink.constData()) != 0) {
+        return std::unexpected(u"Failed recreating resolv.conf symlink: %1"_s.arg(
+            QString::fromLocal8Bit(std::strerror(errno))));
+    }
+    if (::rename(tmpLink.constData(), targetPath) != 0) {
+        const int err = errno;
+        ::unlink(tmpLink.constData());
+        return std::unexpected(u"Failed restoring resolv.conf symlink: %1"_s.arg(
+            QString::fromLocal8Bit(std::strerror(err))));
+    }
+    return {};
+}
+
+std::expected<void, QString> restoreResolvBackupFromDisk() {
+    struct stat st {};
+    if (::lstat(kResolvBackupPath, &st) != 0) {
+        return {};
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(u"Refusing to read non-regular resolv.conf backup"_s);
+    }
+
+    const int fd = ::open(kResolvBackupPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return std::unexpected(u"Failed opening resolv.conf backup: %1"_s.arg(
+            QString::fromLocal8Bit(std::strerror(errno))));
+    }
+
+    QByteArray origData;
+    std::array<char, 4096> buf{};
+    while (true) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return std::unexpected(u"Failed reading resolv.conf backup"_s);
+        }
+        if (n == 0) break;
+        origData.append(buf.data(), static_cast<qsizetype>(n));
+        if (origData.size() > 256 * 1024) {
+            ::close(fd);
+            return std::unexpected(u"resolv.conf backup exceeds safety size limit"_s);
+        }
+    }
+    ::close(fd);
+
+    std::expected<void, QString> res;
+    if (origData.startsWith(kSymlinkBackupPrefix)) {
+        const QByteArray linkTarget = origData.mid(static_cast<qsizetype>(std::strlen(kSymlinkBackupPrefix))).trimmed();
+        res = atomicRestoreSymlink(kResolvConfPath, linkTarget);
+    } else {
+        res = atomicWriteFile(kResolvConfPath, origData, 0644);
+    }
+    if (!res) {
+        return res;
+    }
+
+    ::unlink(kResolvBackupPath);
+    log::info(u"DNS"_s, u"Restored original /etc/resolv.conf"_s);
+    return {};
+}
+
 } // namespace
 
 DnsManager::~DnsManager() {
     if (m_activeIfIndex > 0 || m_usedResolvConfFallback) {
-        (void)restoreDns();
+        if (auto res = restoreDns(); !res) {
+            log::warning(u"DNS"_s, u"DNS teardown warning: %1"_s.arg(res.error()));
+        }
     }
 }
 
@@ -124,6 +252,14 @@ bool DnsManager::isSystemdResolvedAvailable() {
         return false;
     }
     return bus.interface()->isServiceRegistered(QString::fromLatin1(kResolveService));
+}
+
+void DnsManager::recoverStaleBackup() {
+    if (QFileInfo::exists(QString::fromLatin1(kResolvBackupPath))) {
+        if (auto res = restoreResolvBackupFromDisk(); !res) {
+            log::warning(u"DNS"_s, u"Crash-recovery resolv.conf restore warning: %1"_s.arg(res.error()));
+        }
+    }
 }
 
 std::expected<void, QString> DnsManager::applyResolvConfFallback(const QStringList& dnsServers) {
@@ -138,20 +274,42 @@ std::expected<void, QString> DnsManager::applyResolvConfFallback(const QStringLi
         return {};
     }
 
-    const QString resolvPath = QString::fromLatin1(kResolvConfPath);
     const QString backupPath = QString::fromLatin1(kResolvBackupPath);
     QDir().mkpath(QFileInfo(backupPath).absolutePath());
 
-    if (!QFileInfo::exists(backupPath)) {
-        QFile orig(resolvPath);
-        if (orig.open(QIODevice::ReadOnly)) {
-            const QByteArray origData = orig.readAll();
-            orig.close();
-            if (!origData.contains("# Generated by Lethe")) {
-                QFile bak(backupPath);
-                if (bak.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                    bak.write(origData);
-                    bak.close();
+    struct stat bakSt {};
+    if (::lstat(kResolvBackupPath, &bakSt) != 0) {
+        struct stat origSt {};
+        if (::lstat(kResolvConfPath, &origSt) == 0) {
+            QByteArray backupPayload;
+            bool shouldSave = false;
+            if (S_ISLNK(origSt.st_mode)) {
+                std::array<char, 4096> linkBuf{};
+                const ssize_t n = ::readlink(kResolvConfPath, linkBuf.data(), linkBuf.size() - 1);
+                if (n > 0) {
+                    backupPayload = QByteArray(kSymlinkBackupPrefix) + QByteArray(linkBuf.data(), static_cast<qsizetype>(n));
+                    shouldSave = true;
+                }
+            } else if (S_ISREG(origSt.st_mode)) {
+                QFile orig(QString::fromLatin1(kResolvConfPath));
+                if (orig.open(QIODevice::ReadOnly)) {
+                    const QByteArray origData = orig.readAll();
+                    if (!origData.contains("# Generated by Lethe")) {
+                        backupPayload = origData;
+                        shouldSave = true;
+                    }
+                }
+            }
+            if (shouldSave) {
+                const int bfd = ::open(kResolvBackupPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (bfd >= 0) {
+                    const ssize_t wn = ::write(bfd, backupPayload.constData(), static_cast<size_t>(backupPayload.size()));
+                    (void)::fsync(bfd);
+                    ::close(bfd);
+                    if (wn != backupPayload.size()) {
+                        ::unlink(kResolvBackupPath);
+                        return std::unexpected(u"Failed to write /etc/resolv.conf backup"_s);
+                    }
                 }
             }
         }
@@ -162,57 +320,53 @@ std::expected<void, QString> DnsManager::applyResolvConfFallback(const QStringLi
         content += "nameserver " + ip.toLatin1() + "\n";
     }
 
-    QFile out(resolvPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return std::unexpected(u"Failed to write %1: %2"_s.arg(resolvPath, out.errorString()));
+    if (auto wr = atomicWriteFile(kResolvConfPath, content, 0644); !wr) {
+        return wr;
     }
-    out.write(content);
-    out.close();
 
     m_usedResolvConfFallback = true;
-    log::info(u"DNS"_s, u"Updated /etc/resolv.conf with [%1] (backup saved)"_s.arg(validIps.join(u", "_s)));
+    log::info(u"DNS"_s, u"Updated /etc/resolv.conf atomically with [%1]"_s.arg(validIps.join(u", "_s)));
     return {};
 }
 
 std::expected<void, QString> DnsManager::restoreResolvConfFallback() {
-    const QString resolvPath = QString::fromLatin1(kResolvConfPath);
-    const QString backupPath = QString::fromLatin1(kResolvBackupPath);
-
-    if (QFileInfo::exists(backupPath)) {
-        QFile bak(backupPath);
-        if (bak.open(QIODevice::ReadOnly)) {
-            const QByteArray origData = bak.readAll();
-            bak.close();
-            QFile out(resolvPath);
-            if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                out.write(origData);
-                out.close();
-            }
-        }
-        QFile::remove(backupPath);
-        log::info(u"DNS"_s, u"Restored original /etc/resolv.conf"_s);
+    auto res = restoreResolvBackupFromDisk();
+    if (res) {
+        m_usedResolvConfFallback = false;
     }
-    m_usedResolvConfFallback = false;
-    return {};
+    return res;
 }
 
-std::expected<void, QString> DnsManager::applyDns(int ifIndex, const QStringList& dnsServers) {
+std::expected<void, QString> DnsManager::applyDns(int ifIndex, const QStringList& dnsServers, bool allowIpv6) {
     if (dnsServers.isEmpty()) {
         return {};
     }
 
-    if (!isSystemdResolvedAvailable()) {
-        return applyResolvConfFallback(dnsServers);
-    }
-
-    registerDbusTypes();
-
-    QList<ResolvedDnsEntry> entries;
+    QStringList filteredServers;
     for (const QString& server : dnsServers) {
         QHostAddress ip;
         if (!ip.setAddress(server.trimmed())) {
             continue;
         }
+        if (!allowIpv6 && ip.protocol() == QAbstractSocket::IPv6Protocol) {
+            continue;
+        }
+        filteredServers.append(ip.toString());
+    }
+    if (filteredServers.isEmpty()) {
+        return {};
+    }
+
+    if (!isSystemdResolvedAvailable()) {
+        return applyResolvConfFallback(filteredServers);
+    }
+
+    registerDbusTypes();
+
+    QList<ResolvedDnsEntry> entries;
+    entries.reserve(filteredServers.size());
+    for (const QString& server : filteredServers) {
+        QHostAddress ip(server);
         ResolvedDnsEntry entry;
         if (ip.protocol() == QAbstractSocket::IPv4Protocol) {
             entry.family = AF_INET;
@@ -231,37 +385,32 @@ std::expected<void, QString> DnsManager::applyDns(int ifIndex, const QStringList
         return {};
     }
 
-    QDBusInterface mgr(
-        QString::fromLatin1(kResolveService),
-        QString::fromLatin1(kResolvePath),
-        QString::fromLatin1(kResolveManagerIface),
-        QDBusConnection::systemBus());
-
-    if (!mgr.isValid()) {
-        return applyResolvConfFallback(dnsServers);
-    }
-
-    QDBusMessage setDnsReply = mgr.call(u"SetLinkDNS"_s, ifIndex, QVariant::fromValue(entries));
+    const QDBusMessage setDnsReply = callResolvedMethod(
+        u"SetLinkDNS"_s, {ifIndex, QVariant::fromValue(entries)});
     if (setDnsReply.type() == QDBusMessage::ErrorMessage) {
         log::warning(u"DNS"_s, u"SetLinkDNS failed (%1); falling back to /etc/resolv.conf"_s.arg(setDnsReply.errorMessage()));
-        return applyResolvConfFallback(dnsServers);
+        return applyResolvConfFallback(filteredServers);
     }
 
-    QDBusMessage setDefReply = mgr.call(u"SetLinkDefaultRoute"_s, ifIndex, true);
+    // Track active link immediately so restoreDns() reverts even if a later D-Bus call fails
+    m_activeIfIndex = ifIndex;
+
+    const QDBusMessage setDefReply = callResolvedMethod(u"SetLinkDefaultRoute"_s, {ifIndex, true});
     if (setDefReply.type() == QDBusMessage::ErrorMessage) {
         log::warning(u"DNS"_s, u"SetLinkDefaultRoute warning: %1"_s.arg(setDefReply.errorMessage()));
     }
 
-    m_savedOtherLinkDomains.clear();
-    QDBusInterface props(
+    // Query Domains property directly (zero XML Introspect overhead) and preserve already-saved links across re-apply
+    QDBusMessage propMsg = QDBusMessage::createMethodCall(
         QString::fromLatin1(kResolveService),
         QString::fromLatin1(kResolvePath),
         u"org.freedesktop.DBus.Properties"_s,
-        QDBusConnection::systemBus());
-    QDBusReply<QVariant> domainsReply =
-        props.call(u"Get"_s, QString::fromLatin1(kResolveManagerIface), u"Domains"_s);
-    if (domainsReply.isValid()) {
-        const auto arg = domainsReply.value().value<QDBusArgument>();
+        u"Get"_s);
+    propMsg.setArguments({QString::fromLatin1(kResolveManagerIface), u"Domains"_s});
+    const QDBusMessage domainsReply = QDBusConnection::systemBus().call(propMsg, QDBus::Block, 3000);
+    if (domainsReply.type() == QDBusMessage::ReplyMessage && !domainsReply.arguments().isEmpty()) {
+        const QVariant rawVar = domainsReply.arguments().first().value<QDBusVariant>().variant();
+        const auto arg = rawVar.value<QDBusArgument>();
         QList<ResolvedLinkDomainEntry> allDomains;
         arg >> allDomains;
 
@@ -285,57 +434,70 @@ std::expected<void, QString> DnsManager::applyDns(int ifIndex, const QStringList
                 }
             }
             if (hasCatchAll) {
-                m_savedOtherLinkDomains.insert(it.key(), saved);
-                (void)mgr.call(u"SetLinkDomains"_s, it.key(), QVariant::fromValue(filtered));
+                if (!m_savedOtherLinkDomains.contains(it.key())) {
+                    m_savedOtherLinkDomains.insert(it.key(), saved);
+                }
+                (void)callResolvedMethod(u"SetLinkDomains"_s, {it.key(), QVariant::fromValue(filtered)});
             }
         }
     }
 
     const QList<ResolvedDomainEntry> catchAll = {{u"."_s, true}};
-    QDBusMessage setDomReply = mgr.call(u"SetLinkDomains"_s, ifIndex, QVariant::fromValue(catchAll));
+    const QDBusMessage setDomReply = callResolvedMethod(
+        u"SetLinkDomains"_s, {ifIndex, QVariant::fromValue(catchAll)});
     if (setDomReply.type() == QDBusMessage::ErrorMessage) {
+        (void)restoreDns();
         return std::unexpected(u"SetLinkDomains failed: %1"_s.arg(setDomReply.errorMessage()));
     }
 
-    m_activeIfIndex = ifIndex;
     flushDnsCache();
     log::info(u"DNS"_s, u"Applied systemd-resolved DNS [%1] on link #%2"_s.arg(
-        dnsServers.join(u", "_s)).arg(ifIndex));
+        filteredServers.join(u", "_s)).arg(ifIndex));
     return {};
 }
 
 std::expected<void, QString> DnsManager::restoreDns() {
+    QString firstError;
     if (m_usedResolvConfFallback) {
-        return restoreResolvConfFallback();
+        if (auto res = restoreResolvConfFallback(); !res) {
+            firstError = res.error();
+        }
     }
 
-    if (m_activeIfIndex <= 0 || !isSystemdResolvedAvailable()) {
+    if (m_activeIfIndex > 0) {
+        if (isSystemdResolvedAvailable()) {
+            registerDbusTypes();
+            for (auto it = m_savedOtherLinkDomains.cbegin(); it != m_savedOtherLinkDomains.cend(); ++it) {
+                QList<ResolvedDomainEntry> restored;
+                restored.reserve(it.value().size());
+                for (const auto& d : it.value()) {
+                    restored.append({d.domain, d.routingOnly});
+                }
+                const QDBusMessage r = callResolvedMethod(
+                    u"SetLinkDomains"_s, {it.key(), QVariant::fromValue(restored)});
+                if (r.type() == QDBusMessage::ErrorMessage) {
+                    log::warning(u"DNS"_s, u"Failed restoring domains for link #%1: %2"_s
+                                              .arg(it.key())
+                                              .arg(r.errorMessage()));
+                }
+            }
+
+            const QDBusMessage rev = callResolvedMethod(u"RevertLink"_s, {m_activeIfIndex});
+            if (rev.type() == QDBusMessage::ErrorMessage) {
+                log::warning(u"DNS"_s, u"RevertLink #%1 warning: %2"_s
+                                          .arg(m_activeIfIndex)
+                                          .arg(rev.errorMessage()));
+            }
+            flushDnsCache();
+            log::info(u"DNS"_s, u"Restored DNS resolvers for link #%1"_s.arg(m_activeIfIndex));
+        }
         m_activeIfIndex = 0;
         m_savedOtherLinkDomains.clear();
-        return {};
-    }
-    registerDbusTypes();
-
-    QDBusInterface mgr(
-        QString::fromLatin1(kResolveService),
-        QString::fromLatin1(kResolvePath),
-        QString::fromLatin1(kResolveManagerIface),
-        QDBusConnection::systemBus());
-
-    for (auto it = m_savedOtherLinkDomains.cbegin(); it != m_savedOtherLinkDomains.cend(); ++it) {
-        QList<ResolvedDomainEntry> restored;
-        for (const auto& d : it.value()) {
-            restored.append({d.domain, d.routingOnly});
-        }
-        (void)mgr.call(u"SetLinkDomains"_s, it.key(), QVariant::fromValue(restored));
     }
 
-    (void)mgr.call(u"RevertLink"_s, m_activeIfIndex);
-    flushDnsCache();
-
-    log::info(u"DNS"_s, u"Restored DNS resolvers for link #%1"_s.arg(m_activeIfIndex));
-    m_activeIfIndex = 0;
-    m_savedOtherLinkDomains.clear();
+    if (!firstError.isEmpty()) {
+        return std::unexpected(firstError);
+    }
     return {};
 }
 
@@ -343,12 +505,7 @@ void DnsManager::flushDnsCache() {
     if (!isSystemdResolvedAvailable()) {
         return;
     }
-    QDBusInterface mgr(
-        QString::fromLatin1(kResolveService),
-        QString::fromLatin1(kResolvePath),
-        QString::fromLatin1(kResolveManagerIface),
-        QDBusConnection::systemBus());
-    (void)mgr.call(u"FlushCaches"_s);
+    (void)callResolvedMethod(u"FlushCaches"_s);
 }
 
 } // namespace lethe::daemon

@@ -23,6 +23,49 @@ constexpr qsizetype kNonceBytes = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
 constexpr qsizetype kKeyBytes = crypto_aead_xchacha20poly1305_ietf_KEYBYTES;
 constexpr qsizetype kHeaderSize = 4 + 1 + 1 + kSaltBytes + kNonceBytes;
 
+static_assert(CachedVaultKey::kSaltLen == static_cast<size_t>(kSaltBytes));
+static_assert(CachedVaultKey::kKeyLen == static_cast<size_t>(kKeyBytes));
+
+std::expected<QByteArray, QString> encryptWithRawKey(
+    const QByteArray& plaintext,
+    VaultKeyMode mode,
+    const unsigned char* salt,
+    const unsigned char* keyBytes) {
+    std::array<unsigned char, kNonceBytes> nonce{};
+    randombytes_buf(nonce.data(), nonce.size());
+
+    QByteArray header;
+    header.reserve(kHeaderSize);
+    header.append(kMagic.data(), static_cast<qsizetype>(kMagic.size()));
+    header.append(static_cast<char>(kFormatVersion));
+    header.append(static_cast<char>(static_cast<uint8_t>(mode)));
+    header.append(reinterpret_cast<const char*>(salt), kSaltBytes);
+    header.append(reinterpret_cast<const char*>(nonce.data()), kNonceBytes);
+
+    QByteArray out;
+    out.resize(kHeaderSize + plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+    std::memcpy(out.data(), header.constData(), static_cast<size_t>(kHeaderSize));
+
+    unsigned long long cipherLen = 0;
+    const int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        reinterpret_cast<unsigned char*>(out.data() + kHeaderSize),
+        &cipherLen,
+        reinterpret_cast<const unsigned char*>(plaintext.constData()),
+        static_cast<unsigned long long>(plaintext.size()),
+        reinterpret_cast<const unsigned char*>(header.constData()),
+        static_cast<unsigned long long>(header.size()),
+        nullptr,
+        nonce.data(),
+        keyBytes);
+
+    if (rc != 0) {
+        return std::unexpected(u"Vault encryption failed"_s);
+    }
+
+    out.resize(kHeaderSize + static_cast<qsizetype>(cipherLen));
+    return out;
+}
+
 QByteArray machineBindingMaterial() {
     QByteArray material = QSysInfo::machineUniqueId();
     if (material.isEmpty()) {
@@ -82,6 +125,55 @@ std::expected<std::array<unsigned char, kKeyBytes>, QString> deriveKey(
 
 } // namespace
 
+CachedVaultKey::~CachedVaultKey() {
+    clear();
+}
+
+CachedVaultKey::CachedVaultKey(CachedVaultKey&& other) noexcept
+    : m_mode(other.m_mode), m_key(other.m_key) {
+    std::memcpy(m_salt, other.m_salt, kSaltLen);
+    sodium_memzero(other.m_salt, kSaltLen);
+    other.m_key = nullptr;
+}
+
+CachedVaultKey& CachedVaultKey::operator=(CachedVaultKey&& other) noexcept {
+    if (this != &other) {
+        clear();
+        m_mode = other.m_mode;
+        m_key = other.m_key;
+        std::memcpy(m_salt, other.m_salt, kSaltLen);
+        sodium_memzero(other.m_salt, kSaltLen);
+        other.m_key = nullptr;
+    }
+    return *this;
+}
+
+void CachedVaultKey::clear() {
+    if (m_key != nullptr) {
+        sodium_free(m_key);
+        m_key = nullptr;
+    }
+    sodium_memzero(m_salt, kSaltLen);
+    m_mode = VaultKeyMode::MachineBound;
+}
+
+bool CachedVaultKey::assign(VaultKeyMode mode, const unsigned char* saltBytes, const unsigned char* keyBytes) {
+    clear();
+    if (!ensureInitialized() || !saltBytes || !keyBytes) {
+        return false;
+    }
+    auto* buf = static_cast<unsigned char*>(sodium_malloc(kKeyLen));
+    if (!buf) {
+        return false;
+    }
+    std::memcpy(buf, keyBytes, kKeyLen);
+    (void)sodium_mprotect_readonly(buf);
+    std::memcpy(m_salt, saltBytes, kSaltLen);
+    m_mode = mode;
+    m_key = buf;
+    return true;
+}
+
 bool VaultCrypto::isEncryptedVault(const QByteArray& blob) {
     return blob.size() >= kHeaderSize
         && std::memcmp(blob.constData(), kMagic.data(), kMagic.size()) == 0;
@@ -102,6 +194,30 @@ std::expected<VaultMetadata, QString> VaultCrypto::inspectHeader(const QByteArra
     return VaultMetadata{version, static_cast<VaultKeyMode>(modeByte)};
 }
 
+std::expected<CachedVaultKey, QString> VaultCrypto::deriveNewKey(
+    VaultKeyMode mode,
+    const QString& passphrase) {
+    if (!ensureInitialized()) {
+        return std::unexpected(u"libsodium initialization failed"_s);
+    }
+
+    std::array<unsigned char, kSaltBytes> salt{};
+    randombytes_buf(salt.data(), salt.size());
+
+    auto key = deriveKey(mode, salt.data(), passphrase);
+    if (!key) {
+        return std::unexpected(key.error());
+    }
+
+    CachedVaultKey cached;
+    const bool ok = cached.assign(mode, salt.data(), key->data());
+    sodium_memzero(key->data(), key->size());
+    if (!ok) {
+        return std::unexpected(u"Failed to allocate secure memory for vault key"_s);
+    }
+    return cached;
+}
+
 std::expected<QByteArray, QString> VaultCrypto::encrypt(
     const QByteArray& plaintext,
     VaultKeyMode mode,
@@ -111,52 +227,34 @@ std::expected<QByteArray, QString> VaultCrypto::encrypt(
     }
 
     std::array<unsigned char, kSaltBytes> salt{};
-    std::array<unsigned char, kNonceBytes> nonce{};
     randombytes_buf(salt.data(), salt.size());
-    randombytes_buf(nonce.data(), nonce.size());
 
     auto key = deriveKey(mode, salt.data(), passphrase);
     if (!key) {
         return std::unexpected(key.error());
     }
 
-    QByteArray header;
-    header.reserve(kHeaderSize);
-    header.append(kMagic.data(), static_cast<qsizetype>(kMagic.size()));
-    header.append(static_cast<char>(kFormatVersion));
-    header.append(static_cast<char>(static_cast<uint8_t>(mode)));
-    header.append(reinterpret_cast<const char*>(salt.data()), kSaltBytes);
-    header.append(reinterpret_cast<const char*>(nonce.data()), kNonceBytes);
-
-    QByteArray out;
-    out.resize(kHeaderSize + plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
-    std::memcpy(out.data(), header.constData(), static_cast<size_t>(kHeaderSize));
-
-    unsigned long long cipherLen = 0;
-    const int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
-        reinterpret_cast<unsigned char*>(out.data() + kHeaderSize),
-        &cipherLen,
-        reinterpret_cast<const unsigned char*>(plaintext.constData()),
-        static_cast<unsigned long long>(plaintext.size()),
-        reinterpret_cast<const unsigned char*>(header.constData()),
-        static_cast<unsigned long long>(header.size()),
-        nullptr,
-        nonce.data(),
-        key->data());
-
+    auto out = encryptWithRawKey(plaintext, mode, salt.data(), key->data());
     sodium_memzero(key->data(), key->size());
-
-    if (rc != 0) {
-        return std::unexpected(u"Vault encryption failed"_s);
-    }
-
-    out.resize(kHeaderSize + static_cast<qsizetype>(cipherLen));
     return out;
+}
+
+std::expected<QByteArray, QString> VaultCrypto::encryptWithCachedKey(
+    const QByteArray& plaintext,
+    const CachedVaultKey& cachedKey) {
+    if (!ensureInitialized()) {
+        return std::unexpected(u"libsodium initialization failed"_s);
+    }
+    if (!cachedKey.isValid()) {
+        return std::unexpected(u"Vault encryption key is not initialized"_s);
+    }
+    return encryptWithRawKey(plaintext, cachedKey.mode(), cachedKey.salt(), cachedKey.key());
 }
 
 std::expected<QByteArray, QString> VaultCrypto::decrypt(
     const QByteArray& blob,
-    const QString& passphrase) {
+    const QString& passphrase,
+    CachedVaultKey* outCachedKey) {
     if (!ensureInitialized()) {
         return std::unexpected(u"libsodium initialization failed"_s);
     }
@@ -194,15 +292,19 @@ std::expected<QByteArray, QString> VaultCrypto::decrypt(
         nonce,
         key->data());
 
-    sodium_memzero(key->data(), key->size());
-
     if (rc != 0) {
+        sodium_memzero(key->data(), key->size());
         secureWipe(plaintext);
         return std::unexpected(
             meta->keyMode == VaultKeyMode::PassphraseArgon2
                 ? u"Invalid vault passphrase or corrupted vault data"_s
                 : u"Vault authentication failed (tampered data or machine mismatch)"_s);
     }
+
+    if (outCachedKey) {
+        (void)outCachedKey->assign(meta->keyMode, salt, key->data());
+    }
+    sodium_memzero(key->data(), key->size());
 
     plaintext.resize(static_cast<qsizetype>(plainLen));
     return plaintext;

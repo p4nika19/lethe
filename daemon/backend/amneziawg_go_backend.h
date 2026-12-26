@@ -37,7 +37,7 @@ private:
         const QByteArray& payload,
         int timeoutMs = 3000);
 
-    static bool waitForSocket(const QString& socketPath, int timeoutMs = 5000);
+    static bool waitForSocket(const QString& socketPath, QProcess* proc, int timeoutMs = 5000);
 
     std::unique_ptr<QProcess> m_process;
     QString m_activeIfName;

@@ -2,38 +2,106 @@
 
 #include "common/logging/logger.h"
 
+#include <QCoreApplication>
 #include <QEventLoop>
+#include <QList>
+#include <QPointer>
 #include <QTimer>
 
 namespace lethe::core {
 
 using namespace Qt::StringLiterals;
 
-DaemonClient::DaemonClient(QObject* parent) : QObject(parent) {
-    connect(&m_socket, &QLocalSocket::readyRead, this, &DaemonClient::onReadyRead);
-    connect(&m_socket, &QLocalSocket::disconnected, this, &DaemonClient::onDisconnected);
+DaemonClient::DaemonClient(QObject* parent)
+    : QObject(parent),
+      m_socket(std::make_unique<QLocalSocket>()) {
+    attachSocketSignals();
 }
 
 DaemonClient::~DaemonClient() {
     // Do not invoke user callbacks during destruction (callers may already be tearing down)
+    m_socketPath.clear();
     m_pending.clear();
     m_readBuffer.clear();
-    if (m_socket.state() != QLocalSocket::UnconnectedState) {
-        m_socket.disconnect(this);
-        m_socket.abort();
+    if (m_socket) {
+        m_socket->disconnect(this);
+        if (m_socket->state() != QLocalSocket::UnconnectedState) {
+            m_socket->abort();
+        }
     }
+}
+
+void DaemonClient::attachSocketSignals() {
+    if (!m_socket) {
+        return;
+    }
+    connect(m_socket.get(), &QLocalSocket::readyRead, this, &DaemonClient::onReadyRead);
+    connect(m_socket.get(), &QLocalSocket::disconnected, this, &DaemonClient::onDisconnected);
 }
 
 bool DaemonClient::connectToSocket(const QString& socketPath, int timeoutMs) {
     disconnectFromDaemon();
-    m_socket.connectToServer(socketPath);
-    if (!m_socket.waitForConnected(timeoutMs)) {
+    if (!m_socket) {
+        m_socket = std::make_unique<QLocalSocket>();
+        attachSocketSignals();
+    }
+    m_socket->connectToServer(socketPath);
+    if (!m_socket->waitForConnected(timeoutMs)) {
         return false;
     }
     m_socketPath = socketPath;
     log::info(u"IPC"_s, u"Connected to lethed at %1"_s.arg(socketPath));
     emit connectionChanged(true);
     return true;
+}
+
+bool DaemonClient::trySwitchSocket(const QString& socketPath, int timeoutMs) {
+    if (isConnected() && m_socketPath == socketPath) {
+        return true;
+    }
+
+    auto probe = std::make_unique<QLocalSocket>();
+    probe->connectToServer(socketPath);
+    if (!probe->waitForConnected(timeoutMs)) {
+        return false;
+    }
+
+    auto pending = std::move(m_pending);
+    m_pending.clear();
+    m_readBuffer.clear();
+
+    if (m_socket) {
+        m_socket->disconnect(this);
+        if (m_socket->state() != QLocalSocket::UnconnectedState) {
+            m_socket->abort();
+        }
+        if (QCoreApplication::instance()) {
+            m_socket.release()->deleteLater();
+        } else {
+            m_socket.reset();
+        }
+    }
+
+    m_socket = std::move(probe);
+    attachSocketSignals();
+    m_socketPath = socketPath;
+
+    QPointer<DaemonClient> guard(this);
+    for (auto it = pending.begin(); it != pending.end(); ++it) {
+        if (it.value()) {
+            it.value()(std::unexpected(u"Switched daemon socket"_s));
+        }
+        if (!guard) {
+            return false;
+        }
+    }
+
+    log::info(u"IPC"_s, u"Connected to lethed at %1"_s.arg(socketPath));
+    emit connectionChanged(true);
+    if (guard && m_socket && m_socket->bytesAvailable() > 0) {
+        onReadyRead();
+    }
+    return guard && isConnected();
 }
 
 bool DaemonClient::connectAuto(int timeoutMs) {
@@ -46,21 +114,39 @@ bool DaemonClient::connectAuto(int timeoutMs) {
 }
 
 void DaemonClient::disconnectFromDaemon() {
+    m_socketPath.clear();
     auto pending = std::move(m_pending);
     m_pending.clear();
     m_readBuffer.clear();
-    if (m_socket.state() != QLocalSocket::UnconnectedState) {
-        m_socket.abort();
+    if (m_socket && m_socket->state() != QLocalSocket::UnconnectedState) {
+        m_socket->abort();
     }
+    QPointer<DaemonClient> guard(this);
     for (auto it = pending.begin(); it != pending.end(); ++it) {
         if (it.value()) {
             it.value()(std::unexpected(u"Disconnected from daemon"_s));
         }
+        if (!guard) {
+            return;
+        }
+    }
+}
+
+void DaemonClient::closeSilently() {
+    m_socketPath.clear();
+    m_pending.clear();
+    m_readBuffer.clear();
+    if (m_socket) {
+        m_socket->disconnect(this);
+        if (m_socket->state() != QLocalSocket::UnconnectedState) {
+            m_socket->abort();
+        }
+        attachSocketSignals();
     }
 }
 
 bool DaemonClient::isConnected() const {
-    return m_socket.state() == QLocalSocket::ConnectedState;
+    return m_socket && m_socket->state() == QLocalSocket::ConnectedState;
 }
 
 void DaemonClient::sendCommandAsync(
@@ -84,8 +170,19 @@ void DaemonClient::sendCommandAsync(
         {u"cmd"_s, cmd},
         {u"params"_s, params},
     };
-    m_socket.write(ipc::encodeFrame(frame));
-    m_socket.flush();
+    const QByteArray payload = ipc::encodeFrame(frame);
+    if (m_socket->write(payload) < 0) {
+        const QString err = u"Failed to write IPC frame: %1"_s.arg(m_socket->errorString());
+        if (auto it = m_pending.find(reqId); it != m_pending.end()) {
+            auto cb = std::move(it.value());
+            m_pending.erase(it);
+            if (cb) {
+                cb(std::unexpected(err));
+            }
+        }
+        return;
+    }
+    m_socket->flush();
 }
 
 std::expected<QJsonObject, QString> DaemonClient::sendCommandSync(
@@ -105,6 +202,16 @@ std::expected<QJsonObject, QString> DaemonClient::sendCommandSync(
     auto state = std::make_shared<SyncState>();
     state->timer.setSingleShot(true);
     connect(&state->timer, &QTimer::timeout, &state->loop, &QEventLoop::quit);
+    const auto destroyedConn = connect(this, &QObject::destroyed, &state->loop, [state] {
+        if (!state->done) {
+            state->result = std::unexpected(u"DaemonClient destroyed during IPC request"_s);
+            state->done = true;
+        }
+        state->timer.stop();
+        if (state->loop.isRunning()) {
+            state->loop.quit();
+        }
+    });
 
     const QString reqId = QString::number(m_nextRequestId++);
     m_pending.insert(reqId, [state](std::expected<QJsonObject, QString> reply) {
@@ -121,27 +228,58 @@ std::expected<QJsonObject, QString> DaemonClient::sendCommandSync(
         {u"cmd"_s, cmd},
         {u"params"_s, params},
     };
-    m_socket.write(ipc::encodeFrame(frame));
-    m_socket.flush();
+    const QByteArray payload = ipc::encodeFrame(frame);
+    if (m_socket->write(payload) < 0) {
+        disconnect(destroyedConn);
+        m_pending.remove(reqId);
+        return std::unexpected(u"Failed to write IPC frame: %1"_s.arg(m_socket->errorString()));
+    }
+    m_socket->flush();
 
+    QPointer<DaemonClient> guard(this);
     if (!state->done) {
         state->timer.start(timeoutMs);
         state->loop.exec();
     }
-    m_pending.remove(reqId);
+    if (guard) {
+        disconnect(destroyedConn);
+        guard->m_pending.remove(reqId);
+    }
     return state->result;
 }
 
 void DaemonClient::onReadyRead() {
-    m_readBuffer.append(m_socket.readAll());
+    if (!m_socket) {
+        return;
+    }
 
+    m_readBuffer.append(m_socket->readAll());
+    if (m_readBuffer.size() > kMaxReadBufferBytes) {
+        log::error(u"IPC"_s, u"Daemon IPC read buffer exceeded 4 MiB limit; disconnecting"_s);
+        disconnectFromDaemon();
+        return;
+    }
+
+    QList<QByteArray> lines;
+    qsizetype pos = 0;
     while (true) {
-        const qsizetype nl = m_readBuffer.indexOf('\n');
+        const qsizetype nl = m_readBuffer.indexOf('\n', pos);
         if (nl < 0) {
             break;
         }
-        const QByteArray line = m_readBuffer.left(nl);
-        m_readBuffer.remove(0, nl + 1);
+        lines.append(m_readBuffer.mid(pos, nl - pos));
+        pos = nl + 1;
+    }
+    if (pos > 0) {
+        m_readBuffer.remove(0, pos);
+    }
+
+    QPointer<DaemonClient> guard(this);
+    const QLocalSocket* originSocket = m_socket.get();
+    for (const QByteArray& line : lines) {
+        if (!guard || !isConnected() || m_socket.get() != originSocket) {
+            break;
+        }
         if (line.trimmed().isEmpty()) {
             continue;
         }
@@ -158,6 +296,9 @@ void DaemonClient::onReadyRead() {
                 emit stateEventReceived(snap);
             } else if (ev == u"telemetry"_s) {
                 emit telemetryEventReceived(snap);
+            }
+            if (!guard || !isConnected() || m_socket.get() != originSocket) {
+                break;
             }
             continue;
         }
@@ -177,16 +318,25 @@ void DaemonClient::onReadyRead() {
                 cb(std::unexpected(parsed->value(u"error"_s).toString(u"Daemon command failed"_s)));
             }
         }
+        if (!guard || !isConnected() || m_socket.get() != originSocket) {
+            break;
+        }
     }
 }
 
 void DaemonClient::onDisconnected() {
     m_socketPath.clear();
+    m_readBuffer.clear();
     auto pending = std::move(m_pending);
     m_pending.clear();
+
+    QPointer<DaemonClient> guard(this);
     for (auto it = pending.begin(); it != pending.end(); ++it) {
         if (it.value()) {
             it.value()(std::unexpected(u"Daemon connection lost"_s));
+        }
+        if (!guard) {
+            return;
         }
     }
     emit connectionChanged(false);

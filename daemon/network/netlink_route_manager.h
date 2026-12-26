@@ -5,6 +5,7 @@
 
 #include <QHostAddress>
 #include <QList>
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -15,7 +16,7 @@
 namespace lethe::daemon {
 
 struct PhysicalGateway {
-    QHostAddress gateway;
+    QHostAddress gateway; // May be null for on-link / PPPoE / WWAN point-to-point default routes
     int ifIndex = 0;
     QString ifName;
 };
@@ -50,6 +51,7 @@ struct PolicyRoutingConfig {
     bool hasAppRules = false;
     bool bypassLan = true;
     bool blockIpv6Leaks = true;
+    bool tunnelHasIpv6 = false;
 };
 
 class NetlinkRouteManager {
@@ -75,12 +77,12 @@ public:
         const QStringList& cidrAddresses,
         int mtu);
 
-    std::expected<PhysicalGateway, QString> physicalDefaultGateway(net::IpFamily family) const;
+    std::expected<PhysicalGateway, QString> physicalDefaultGateway(
+        net::IpFamily family,
+        int excludeIfIndex = 0) const;
 
     std::expected<void, QString> setupPolicyRouting(const PolicyRoutingConfig& config);
-
-    std::expected<void, QString> addExclusionRoute(const net::IpPrefix& prefix);
-    std::expected<void, QString> addTunnelRoute(const net::IpPrefix& prefix, int ifIndex);
+    void cleanupStaleLetheRouting();
 
     void rollbackAllRoutes();
 
@@ -88,16 +90,19 @@ private:
     std::expected<void, QString> ensureSocket() const;
     std::expected<void, QString> addInterfaceAddress(int ifIndex, const net::IpPrefix& prefix);
     std::expected<void, QString> setLinkMtuAndUp(const QString& ifName, int mtu);
-    std::expected<void, QString> sendRouteChange(uint16_t nlmsgType, const InstalledRoute& route);
-    std::expected<void, QString> sendRuleChange(uint16_t nlmsgType, const InstalledRule& rule);
+    std::expected<bool, QString> sendRouteChange(uint16_t nlmsgType, const InstalledRoute& route);
+    std::expected<bool, QString> sendRuleChange(uint16_t nlmsgType, const InstalledRule& rule);
     std::expected<void, QString> installRouteTracked(const InstalledRoute& route);
     std::expected<void, QString> installRuleTracked(const InstalledRule& rule);
-    static void relaxStrictRpFilter(const QString& ifName);
+    void saveAndWriteSysctl(const QString& path, const QByteArray& value);
+    void relaxStrictRpFilter(const QString& ifName);
+    void restoreSavedSysctls();
 
     mutable int m_nlFd = -1;
     mutable uint32_t m_seq = 1;
     QList<InstalledRoute> m_installedRoutes;
     QList<InstalledRule> m_installedRules;
+    QMap<QString, QByteArray> m_savedSysctls;
 };
 
 } // namespace lethe::daemon

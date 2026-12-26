@@ -1,6 +1,9 @@
 #include "tests/test_qml_smoke.h"
 
 #include "client/ui/controllers/app_controller.h"
+#include "client/ui/models/log_list_model.h"
+#include "client/ui/models/profile_list_model.h"
+#include "common/logging/logger.h"
 
 #include <QDir>
 #include <QImage>
@@ -99,6 +102,44 @@ void LetheQmlSmokeTest::loadsMainAndAllPagesWithZeroWarnings() {
         }
         if (page == 4) captureIfRequested(u"ru_05_diagnostics_dark.png"_s);
         if (page == 6) captureIfRequested(u"ru_06_settings_dark.png"_s);
+    }
+
+    // Verify unfiltered allProfilesModel stays unaffected when profileModel is filtered
+    controller.profileModel()->setSearchQuery(u"Tokyo"_s);
+    QCOMPARE(controller.profileModel()->rowCount(), 1);
+    QCOMPARE(controller.allProfilesModel()->rowCount(), 2);
+    controller.profileModel()->setSearchQuery(QString{});
+    QCOMPARE(controller.profileModel()->rowCount(), 2);
+
+    // Verify LogListModel monotonic seq deduplication and level filtering
+    const int beforeLogs = controller.logModel()->rowCount();
+    lethe::log::info(u"SmokeTest"_s, u"Unique smoke test marker 1"_s);
+    lethe::log::warning(u"SmokeTest"_s, u"Unique smoke test marker 2"_s);
+    QTest::qWait(50);
+    QVERIFY(controller.logModel()->rowCount() >= beforeLogs + 2);
+    controller.logModel()->setSearchQuery(u"Unique smoke test marker"_s);
+    QCOMPARE(controller.logModel()->rowCount(), 2);
+    controller.logModel()->setMinLevel(static_cast<int>(lethe::log::Level::Warning));
+    QCOMPARE(controller.logModel()->rowCount(), 1);
+    controller.logModel()->setMinLevel(0);
+    controller.logModel()->setSearchQuery(QString{});
+
+    // Open and close every modal Popup to verify zero runtime QML warnings
+    for (const QString& modalName : {
+             u"importModal"_s,
+             u"exportQrModal"_s,
+             u"keyWorkbenchModal"_s,
+             u"processPickerModal"_s,
+         }) {
+        auto* modalObj = window->findChild<QObject*>(modalName);
+        QVERIFY2(modalObj != nullptr, qPrintable(u"Missing modal: "_s + modalName));
+        if (modalName == u"exportQrModal"_s) {
+            modalObj->setProperty("profileId", p1);
+        }
+        modalObj->setProperty("open", true);
+        QTest::qWait(100);
+        modalObj->setProperty("open", false);
+        QTest::qWait(80);
     }
 
     controller.setTheme(u"light"_s);

@@ -18,7 +18,7 @@ constexpr qsizetype kKeyBytes = 32;
 bool ensureInitialized() {
     static std::once_flag flag;
     static bool ok = false;
-    std::call_once(flag, []() { ok = (sodium_init() >= 0); });
+    std::call_once(flag, [] { ok = (sodium_init() >= 0); });
     return ok;
 }
 
@@ -40,12 +40,15 @@ std::expected<KeyPair, QString> generateKeyPair() {
         return std::unexpected(u"Curve25519 scalar multiplication failed"_s);
     }
 
-    KeyPair pair;
-    pair.privateKeyB64 = QString::fromLatin1(
-        QByteArray(reinterpret_cast<const char*>(priv.data()), kKeyBytes).toBase64());
-    pair.publicKeyB64 = QString::fromLatin1(
-        QByteArray(reinterpret_cast<const char*>(pub.data()), kKeyBytes).toBase64());
+    QByteArray privB64 = QByteArray::fromRawData(reinterpret_cast<const char*>(priv.data()), kKeyBytes).toBase64();
+    QByteArray pubB64 = QByteArray::fromRawData(reinterpret_cast<const char*>(pub.data()), kKeyBytes).toBase64();
 
+    KeyPair pair;
+    pair.privateKeyB64 = QString::fromLatin1(privB64);
+    pair.publicKeyB64 = QString::fromLatin1(pubB64);
+
+    secureWipe(privB64);
+    secureWipe(pubB64);
     sodium_memzero(priv.data(), priv.size());
     sodium_memzero(pub.data(), pub.size());
     return pair;
@@ -70,8 +73,9 @@ std::expected<QString, QString> derivePublicKey(QStringView privateKeyB64) {
         return std::unexpected(u"Failed to derive Curve25519 public key"_s);
     }
 
-    QString result = QString::fromLatin1(
-        QByteArray(reinterpret_cast<const char*>(pub.data()), kKeyBytes).toBase64());
+    QByteArray pubB64 = QByteArray::fromRawData(reinterpret_cast<const char*>(pub.data()), kKeyBytes).toBase64();
+    QString result = QString::fromLatin1(pubB64);
+    secureWipe(pubB64);
     sodium_memzero(pub.data(), pub.size());
     return result;
 }
@@ -82,21 +86,27 @@ std::expected<QString, QString> generateRandomKey32B64() {
     }
     std::array<unsigned char, kKeyBytes> raw{};
     randombytes_buf(raw.data(), raw.size());
-    QString b64 = QString::fromLatin1(
-        QByteArray(reinterpret_cast<const char*>(raw.data()), kKeyBytes).toBase64());
+    QByteArray b64Bytes = QByteArray::fromRawData(reinterpret_cast<const char*>(raw.data()), kKeyBytes).toBase64();
+    QString b64 = QString::fromLatin1(b64Bytes);
+    secureWipe(b64Bytes);
     sodium_memzero(raw.data(), raw.size());
     return b64;
 }
 
 std::expected<QByteArray, QString> decodeBase64Key(QStringView keyB64) {
-    const QString trimmed = keyB64.trimmed().toString();
+    QString trimmed = keyB64.trimmed().toString();
     if (trimmed.size() != 44 || !trimmed.endsWith(u'=')) {
+        secureWipe(trimmed);
         return std::unexpected(u"Key must be 44-character standard Base64"_s);
     }
-    const auto decoded = QByteArray::fromBase64Encoding(
-        trimmed.toLatin1(), QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+    QByteArray latin = trimmed.toLatin1();
+    secureWipe(trimmed);
+    auto decoded = QByteArray::fromBase64Encoding(
+        latin, QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+    secureWipe(latin);
     if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok
         || decoded.decoded.size() != kKeyBytes) {
+        secureWipe(decoded.decoded);
         return std::unexpected(u"Invalid 32-byte Base64 key encoding"_s);
     }
     return decoded.decoded;
@@ -116,29 +126,38 @@ std::expected<QString, QString> keyBase64ToHex(QStringView keyB64) {
     if (!raw) {
         return std::unexpected(raw.error());
     }
-    QString hex = QString::fromLatin1(raw->toHex());
+    QByteArray hexBytes = raw->toHex();
+    QString hex = QString::fromLatin1(hexBytes);
+    secureWipe(hexBytes);
     secureWipe(*raw);
     return hex;
 }
 
 std::expected<QString, QString> keyHexToBase64(QStringView keyHex) {
-    const QString trimmed = keyHex.trimmed().toString();
+    QString trimmed = keyHex.trimmed().toString();
     if (trimmed.size() != 64) {
+        secureWipe(trimmed);
         return std::unexpected(u"Hex key must be exactly 64 characters"_s);
     }
     for (const QChar ch : trimmed) {
         const auto u = ch.unicode();
         const bool isHex = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
         if (!isHex) {
+            secureWipe(trimmed);
             return std::unexpected(u"Invalid hexadecimal character in key"_s);
         }
     }
-    QByteArray raw = QByteArray::fromHex(trimmed.toLatin1());
+    QByteArray latin = trimmed.toLatin1();
+    secureWipe(trimmed);
+    QByteArray raw = QByteArray::fromHex(latin);
+    secureWipe(latin);
     if (raw.size() != kKeyBytes) {
         secureWipe(raw);
         return std::unexpected(u"Decoded hex key is not 32 bytes"_s);
     }
-    QString b64 = QString::fromLatin1(raw.toBase64());
+    QByteArray b64Bytes = raw.toBase64();
+    QString b64 = QString::fromLatin1(b64Bytes);
+    secureWipe(b64Bytes);
     secureWipe(raw);
     return b64;
 }
@@ -196,6 +215,13 @@ void secureWipe(QByteArray& data) {
         sodium_memzero(data.data(), static_cast<size_t>(data.size()));
     }
     data.clear();
+}
+
+void secureWipe(QString& str) {
+    if (!str.isEmpty()) {
+        sodium_memzero(str.data(), static_cast<size_t>(str.size()) * sizeof(QChar));
+    }
+    str.clear();
 }
 
 } // namespace lethe::crypto

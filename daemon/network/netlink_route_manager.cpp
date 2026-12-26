@@ -16,6 +16,7 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 
 namespace lethe::daemon {
 
@@ -23,20 +24,39 @@ using namespace Qt::StringLiterals;
 
 namespace {
 
-void addAttr(nlmsghdr* nlh, size_t maxLen, uint16_t type, const void* data, size_t dataLen) {
-    const size_t len = RTA_LENGTH(dataLen);
-    if (NLMSG_ALIGN(nlh->nlmsg_len) + RTA_ALIGN(len) > maxLen) {
-        return;
+template <size_t Capacity>
+struct NetlinkPacket {
+    alignas(nlmsghdr) std::array<uint8_t, Capacity> bytes{};
+
+    nlmsghdr* header() { return reinterpret_cast<nlmsghdr*>(bytes.data()); }
+    const nlmsghdr* header() const { return reinterpret_cast<const nlmsghdr*>(bytes.data()); }
+
+    template <typename Payload>
+    Payload* payload() {
+        return reinterpret_cast<Payload*>(bytes.data() + NLMSG_HDRLEN);
     }
-    auto* rta = reinterpret_cast<rtattr*>(
-        reinterpret_cast<char*>(nlh) + NLMSG_ALIGN(nlh->nlmsg_len));
-    rta->rta_type = type;
-    rta->rta_len = static_cast<uint16_t>(len);
-    if (dataLen > 0) {
-        std::memcpy(RTA_DATA(rta), data, dataLen);
+
+    bool addAttr(uint16_t type, const void* data, size_t dataLen) {
+        const size_t rtaLen = RTA_LENGTH(dataLen);
+        if (rtaLen > std::numeric_limits<uint16_t>::max()) {
+            return false;
+        }
+        auto* nlh = header();
+        const size_t offset = NLMSG_ALIGN(nlh->nlmsg_len);
+        const size_t alignedLen = RTA_ALIGN(rtaLen);
+        if (offset + alignedLen > Capacity) {
+            return false;
+        }
+        auto* rta = reinterpret_cast<rtattr*>(bytes.data() + offset);
+        rta->rta_type = type;
+        rta->rta_len = static_cast<uint16_t>(rtaLen);
+        if (dataLen > 0) {
+            std::memcpy(bytes.data() + offset + RTA_LENGTH(0), data, dataLen);
+        }
+        nlh->nlmsg_len = static_cast<uint32_t>(offset + alignedLen);
+        return true;
     }
-    nlh->nlmsg_len = static_cast<uint32_t>(NLMSG_ALIGN(nlh->nlmsg_len) + RTA_ALIGN(len));
-}
+};
 
 QByteArray addressBytes(const QHostAddress& addr, net::IpFamily family) {
     if (family == net::IpFamily::IPv4) {
@@ -58,24 +78,48 @@ QString ifIndexToName(int idx) {
     return {};
 }
 
+bool isInterfaceUp(const QString& ifName) {
+    if (ifName.isEmpty()) {
+        return false;
+    }
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return true;
+    }
+    ifreq ifr{};
+    const QByteArray nameBytes = ifName.toLatin1();
+    std::strncpy(ifr.ifr_name, nameBytes.constData(), IFNAMSIZ - 1);
+    const bool ok = (::ioctl(fd, SIOCGIFFLAGS, &ifr) == 0);
+    ::close(fd);
+    return !ok || ((static_cast<unsigned short>(ifr.ifr_flags) & IFF_UP) != 0);
+}
+
 bool isVirtualTunnelName(const QString& ifName) {
     return ifName.startsWith(u"amn"_s) || ifName.startsWith(u"lethe"_s)
         || ifName.startsWith(u"wg"_s) || ifName.startsWith(u"tun"_s)
         || ifName.startsWith(u"tap"_s) || ifName == u"lo"_s;
 }
 
-std::expected<void, QString> readNetlinkAck(int fd, uint32_t expectedSeq, bool isDelete = false) {
+// Returns true if newly created/deleted, false if already existed (EEXIST) or already absent (ESRCH/ENOENT)
+std::expected<bool, QString> readNetlinkAck(int fd, uint32_t expectedSeq, bool isDelete = false) {
     std::array<char, 8192> buf{};
     while (true) {
-        ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+        sockaddr_nl src{};
+        socklen_t srcLen = sizeof(src);
+        ssize_t n = ::recvfrom(
+            fd, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&src), &srcLen);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            return std::unexpected(u"Netlink recv failed: %1"_s.arg(QString::fromLocal8Bit(std::strerror(errno))));
+            return std::unexpected(
+                u"Netlink recv failed: %1"_s.arg(QString::fromLocal8Bit(std::strerror(errno))));
         }
         if (n == 0) {
             return std::unexpected(u"Netlink socket closed unexpectedly (EOF)"_s);
+        }
+        if (src.nl_pid != 0) {
+            continue; // Ignore non-kernel netlink datagrams
         }
         for (auto* nlh = reinterpret_cast<nlmsghdr*>(buf.data());
              NLMSG_OK(nlh, static_cast<size_t>(n));
@@ -84,21 +128,24 @@ std::expected<void, QString> readNetlinkAck(int fd, uint32_t expectedSeq, bool i
                 continue;
             }
             if (nlh->nlmsg_type == NLMSG_ERROR) {
+                if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(nlmsgerr))) {
+                    return std::unexpected(u"Truncated NLMSG_ERROR from kernel"_s);
+                }
                 const auto* err = reinterpret_cast<const nlmsgerr*>(NLMSG_DATA(nlh));
                 if (err->error == 0) {
-                    return {};
+                    return true;
                 }
                 if (!isDelete && err->error == -EEXIST) {
-                    return {};
+                    return false;
                 }
                 if (isDelete && (err->error == -ESRCH || err->error == -ENOENT)) {
-                    return {};
+                    return false;
                 }
                 return std::unexpected(
                     u"Netlink operation failed: %1"_s.arg(QString::fromLocal8Bit(std::strerror(-err->error))));
             }
             if (nlh->nlmsg_type == NLMSG_DONE) {
-                return {};
+                return true;
             }
         }
     }
@@ -109,6 +156,13 @@ void writeSysctlValue(const QString& path, const QByteArray& value) {
     if (f.open(QIODevice::WriteOnly | QIODevice::Unbuffered)) {
         (void)f.write(value);
     }
+}
+
+QString sysctlIfaceName(const QString& ifName) {
+    QString s = ifName;
+    // Linux procfs maps dots in VLAN interface names (e.g. eth0.100) to slashes
+    s.replace(u'.', u'/');
+    return s;
 }
 
 } // namespace
@@ -123,20 +177,43 @@ NetlinkRouteManager::~NetlinkRouteManager() {
     }
 }
 
+void NetlinkRouteManager::saveAndWriteSysctl(const QString& path, const QByteArray& value) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QByteArray cur = f.readAll().trimmed();
+    f.close();
+    if (cur == value.trimmed()) {
+        return;
+    }
+    if (!m_savedSysctls.contains(path)) {
+        m_savedSysctls.insert(path, cur + '\n');
+    }
+    writeSysctlValue(path, value);
+}
+
 void NetlinkRouteManager::relaxStrictRpFilter(const QString& ifName) {
     if (ifName.isEmpty() || ifName.contains(u'/')) {
         return;
     }
-    const QString path = u"/proc/sys/net/ipv4/conf/%1/rp_filter"_s.arg(ifName);
+    const QString path = u"/proc/sys/net/ipv4/conf/%1/rp_filter"_s.arg(sysctlIfaceName(ifName));
     QFile f(path);
     if (f.open(QIODevice::ReadOnly)) {
         const QByteArray cur = f.readAll().trimmed();
         f.close();
-        // Strict rp_filter=1 drops asymmetric split-tunnel replies; relax to loose (2)
+        // Strict rp_filter=1 drops asymmetric split-tunnel replies; relax to loose (2) and restore on rollback
         if (cur == "1") {
-            writeSysctlValue(path, "2\n");
+            saveAndWriteSysctl(path, "2\n");
         }
     }
+}
+
+void NetlinkRouteManager::restoreSavedSysctls() {
+    for (auto it = m_savedSysctls.cbegin(); it != m_savedSysctls.cend(); ++it) {
+        writeSysctlValue(it.key(), it.value());
+    }
+    m_savedSysctls.clear();
 }
 
 std::expected<void, QString> NetlinkRouteManager::ensureSocket() const {
@@ -153,6 +230,7 @@ std::expected<void, QString> NetlinkRouteManager::ensureSocket() const {
     tv.tv_sec = 3;
     tv.tv_usec = 0;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     sockaddr_nl sa{};
     sa.nl_family = AF_NETLINK;
@@ -180,36 +258,39 @@ std::expected<void, QString> NetlinkRouteManager::addInterfaceAddress(int ifInde
         return std::unexpected(ok.error());
     }
 
-    struct {
-        nlmsghdr nlh;
-        ifaddrmsg ifa;
-        char buf[256];
-    } req{};
-
+    NetlinkPacket<512> req;
     const uint32_t seq = m_seq++;
-    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(ifaddrmsg));
-    req.nlh.nlmsg_type = RTM_NEWADDR;
-    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
-    req.nlh.nlmsg_seq = seq;
+    auto* nlh = req.header();
+    nlh->nlmsg_len = NLMSG_LENGTH(sizeof(ifaddrmsg));
+    nlh->nlmsg_type = RTM_NEWADDR;
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
+    nlh->nlmsg_seq = seq;
 
-    req.ifa.ifa_family = (prefix.family == net::IpFamily::IPv4) ? AF_INET : AF_INET6;
-    req.ifa.ifa_prefixlen = static_cast<uint8_t>(prefix.prefixLength);
-    req.ifa.ifa_index = static_cast<uint32_t>(ifIndex);
-    req.ifa.ifa_scope = RT_SCOPE_UNIVERSE;
+    auto* ifa = req.payload<ifaddrmsg>();
+    ifa->ifa_family = (prefix.family == net::IpFamily::IPv4) ? AF_INET : AF_INET6;
+    ifa->ifa_prefixlen = static_cast<uint8_t>(prefix.prefixLength);
+    ifa->ifa_index = static_cast<uint32_t>(ifIndex);
+    ifa->ifa_scope = RT_SCOPE_UNIVERSE;
 
     const QByteArray raw = addressBytes(prefix.network, prefix.family);
-    addAttr(&req.nlh, sizeof(req), IFA_LOCAL, raw.constData(), static_cast<size_t>(raw.size()));
-    addAttr(&req.nlh, sizeof(req), IFA_ADDRESS, raw.constData(), static_cast<size_t>(raw.size()));
+    if (!req.addAttr(IFA_LOCAL, raw.constData(), static_cast<size_t>(raw.size()))
+        || !req.addAttr(IFA_ADDRESS, raw.constData(), static_cast<size_t>(raw.size()))) {
+        return std::unexpected(u"Netlink buffer overflow building RTM_NEWADDR"_s);
+    }
 
     sockaddr_nl kernel{};
     kernel.nl_family = AF_NETLINK;
-    if (::sendto(m_nlFd, &req, req.nlh.nlmsg_len, 0,
+    if (::sendto(m_nlFd, req.bytes.data(), nlh->nlmsg_len, 0,
                  reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) < 0) {
         return std::unexpected(u"Failed to send RTM_NEWADDR: %1"_s.arg(
             QString::fromLocal8Bit(std::strerror(errno))));
     }
 
-    return readNetlinkAck(m_nlFd, seq);
+    auto ack = readNetlinkAck(m_nlFd, seq);
+    if (!ack) {
+        return std::unexpected(ack.error());
+    }
+    return {};
 }
 
 std::expected<void, QString> NetlinkRouteManager::setLinkMtuAndUp(const QString& ifName, int mtu) {
@@ -238,7 +319,8 @@ std::expected<void, QString> NetlinkRouteManager::setLinkMtuAndUp(const QString&
         return std::unexpected(u"SIOCGIFFLAGS failed: %1"_s.arg(QString::fromLocal8Bit(std::strerror(err))));
     }
 
-    ifr.ifr_flags = static_cast<short>(ifr.ifr_flags | IFF_UP | IFF_RUNNING);
+    const unsigned short flags = static_cast<unsigned short>(ifr.ifr_flags) | static_cast<unsigned short>(IFF_UP);
+    ifr.ifr_flags = static_cast<short>(flags);
     if (::ioctl(fd, SIOCSIFFLAGS, &ifr) != 0) {
         const int err = errno;
         ::close(fd);
@@ -259,7 +341,6 @@ std::expected<void, QString> NetlinkRouteManager::configureInterface(
         return std::unexpected(ifIdx.error());
     }
 
-    bool hasIpv6 = false;
     for (const QString& entry : cidrAddresses) {
         auto parsed = net::parsePrefix(entry);
         if (!parsed) {
@@ -271,20 +352,9 @@ std::expected<void, QString> NetlinkRouteManager::configureInterface(
         net::IpPrefix assignPrefix = *parsed;
         assignPrefix.network = hostIp;
 
-        if (assignPrefix.family == net::IpFamily::IPv6) {
-            hasIpv6 = true;
-        }
         if (auto res = addInterfaceAddress(*ifIdx, assignPrefix); !res) {
             return std::unexpected(u"Failed to assign %1 to %2: %3"_s.arg(entry, ifName, res.error()));
         }
-    }
-
-    if (!hasIpv6) {
-        net::IpPrefix ula;
-        ula.family = net::IpFamily::IPv6;
-        ula.network = QHostAddress(u"fd4c:6574:6865::2"_s);
-        ula.prefixLength = 64;
-        (void)addInterfaceAddress(*ifIdx, ula);
     }
 
     if (auto res = setLinkMtuAndUp(ifName, mtu); !res) {
@@ -292,7 +362,7 @@ std::expected<void, QString> NetlinkRouteManager::configureInterface(
     }
 
     relaxStrictRpFilter(ifName);
-    writeSysctlValue(u"/proc/sys/net/ipv4/conf/all/src_valid_mark"_s, "1\n");
+    saveAndWriteSysctl(u"/proc/sys/net/ipv4/conf/all/src_valid_mark"_s, "1\n");
 
     log::info(u"Route"_s, u"Interface %1 configured (MTU %2, %3 address(es))"_s
                               .arg(ifName)
@@ -301,64 +371,86 @@ std::expected<void, QString> NetlinkRouteManager::configureInterface(
     return {};
 }
 
-std::expected<PhysicalGateway, QString> NetlinkRouteManager::physicalDefaultGateway(net::IpFamily family) const {
+std::expected<PhysicalGateway, QString> NetlinkRouteManager::physicalDefaultGateway(
+    net::IpFamily family,
+    int excludeIfIndex) const {
     if (auto ok = ensureSocket(); !ok) {
         return std::unexpected(ok.error());
     }
 
-    struct {
-        nlmsghdr nlh;
-        rtmsg rtm;
-    } req{};
-
+    NetlinkPacket<128> req;
     const uint32_t seq = m_seq++;
-    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
-    req.nlh.nlmsg_type = RTM_GETROUTE;
-    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    req.nlh.nlmsg_seq = seq;
-    req.rtm.rtm_family = (family == net::IpFamily::IPv4) ? AF_INET : AF_INET6;
-    req.rtm.rtm_table = RT_TABLE_MAIN;
+    auto* nlh = req.header();
+    nlh->nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
+    nlh->nlmsg_type = RTM_GETROUTE;
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    nlh->nlmsg_seq = seq;
+
+    auto* rtm = req.payload<rtmsg>();
+    rtm->rtm_family = (family == net::IpFamily::IPv4) ? AF_INET : AF_INET6;
+    rtm->rtm_table = RT_TABLE_MAIN;
 
     sockaddr_nl kernel{};
     kernel.nl_family = AF_NETLINK;
-    if (::sendto(m_nlFd, &req, req.nlh.nlmsg_len, 0,
+    if (::sendto(m_nlFd, req.bytes.data(), nlh->nlmsg_len, 0,
                  reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) < 0) {
         return std::unexpected(u"Failed to query default gateway via netlink"_s);
     }
 
     PhysicalGateway best;
+    bool found = false;
     uint32_t bestPriority = 0xFFFFFFFFU;
-    std::array<char, 16384> buf{};
+    std::array<char, 32768> buf{};
     bool done = false;
 
     while (!done) {
-        ssize_t n = ::recv(m_nlFd, buf.data(), buf.size(), 0);
-        if (n <= 0) {
-            break;
-        }
-        for (auto* nlh = reinterpret_cast<nlmsghdr*>(buf.data());
-             NLMSG_OK(nlh, static_cast<size_t>(n));
-             nlh = NLMSG_NEXT(nlh, n)) {
-            if (nlh->nlmsg_seq != seq) {
+        sockaddr_nl src{};
+        socklen_t srcLen = sizeof(src);
+        ssize_t n = ::recvfrom(
+            m_nlFd, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&src), &srcLen);
+        if (n < 0) {
+            if (errno == EINTR) {
                 continue;
             }
-            if (nlh->nlmsg_type == NLMSG_DONE) {
+            return std::unexpected(u"Netlink gateway dump recv failed: %1"_s.arg(
+                QString::fromLocal8Bit(std::strerror(errno))));
+        }
+        if (n == 0) {
+            break;
+        }
+        if (src.nl_pid != 0) {
+            continue;
+        }
+        for (auto* msg = reinterpret_cast<nlmsghdr*>(buf.data());
+             NLMSG_OK(msg, static_cast<size_t>(n));
+             msg = NLMSG_NEXT(msg, n)) {
+            if (msg->nlmsg_seq != seq) {
+                continue;
+            }
+            if (msg->nlmsg_type == NLMSG_DONE) {
                 done = true;
                 break;
             }
-            if (nlh->nlmsg_type != RTM_NEWROUTE) {
+            if (msg->nlmsg_type == NLMSG_ERROR) {
+                done = true;
+                break;
+            }
+            if (msg->nlmsg_type != RTM_NEWROUTE) {
                 continue;
             }
-            const auto* rtm = reinterpret_cast<const rtmsg*>(NLMSG_DATA(nlh));
-            if (rtm->rtm_table != RT_TABLE_MAIN || rtm->rtm_dst_len != 0) {
+            const auto* rm = reinterpret_cast<const rtmsg*>(NLMSG_DATA(msg));
+            if (rm->rtm_table != RT_TABLE_MAIN || rm->rtm_dst_len != 0 || rm->rtm_type != RTN_UNICAST) {
+                continue;
+            }
+            if ((rm->rtm_flags & RTNH_F_LINKDOWN) != 0) {
                 continue;
             }
 
             QHostAddress gw;
             int oif = 0;
             uint32_t priority = 0;
-            int attrLen = static_cast<int>(RTM_PAYLOAD(nlh));
-            for (const auto* rta = RTM_RTA(rtm); RTA_OK(rta, attrLen); rta = RTA_NEXT(rta, attrLen)) {
+            int attrLen = static_cast<int>(RTM_PAYLOAD(msg));
+            for (const auto* rta = RTM_RTA(rm); RTA_OK(rta, attrLen); rta = RTA_NEXT(rta, attrLen)) {
                 if (rta->rta_type == RTA_GATEWAY) {
                     if (family == net::IpFamily::IPv4 && RTA_PAYLOAD(rta) == 4) {
                         uint32_t v4 = 0;
@@ -376,8 +468,16 @@ std::expected<PhysicalGateway, QString> NetlinkRouteManager::physicalDefaultGate
                 }
             }
 
+            if (oif <= 0 || (excludeIfIndex > 0 && oif == excludeIfIndex)) {
+                continue;
+            }
             const QString ifName = ifIndexToName(oif);
-            if (!gw.isNull() && !isVirtualTunnelName(ifName) && priority <= bestPriority) {
+            if (ifName.isEmpty() || isVirtualTunnelName(ifName) || !isInterfaceUp(ifName)) {
+                continue;
+            }
+            // Support both gateway routes AND gateway-less point-to-point/PPPoE/WWAN default routes
+            if (!found || priority < bestPriority || (priority == bestPriority && !gw.isNull() && best.gateway.isNull())) {
+                found = true;
                 bestPriority = priority;
                 best.gateway = gw;
                 best.ifIndex = oif;
@@ -386,62 +486,65 @@ std::expected<PhysicalGateway, QString> NetlinkRouteManager::physicalDefaultGate
         }
     }
 
-    if (best.gateway.isNull()) {
+    if (!found) {
         return std::unexpected(u"No physical default gateway found in RT_TABLE_MAIN"_s);
     }
     return best;
 }
 
-std::expected<void, QString> NetlinkRouteManager::sendRouteChange(
+std::expected<bool, QString> NetlinkRouteManager::sendRouteChange(
     uint16_t nlmsgType,
     const InstalledRoute& route) {
     if (auto ok = ensureSocket(); !ok) {
         return std::unexpected(ok.error());
     }
 
-    struct {
-        nlmsghdr nlh;
-        rtmsg rtm;
-        char buf[320];
-    } req{};
-
+    NetlinkPacket<512> req;
     const uint32_t seq = m_seq++;
-    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
-    req.nlh.nlmsg_type = nlmsgType;
-    req.nlh.nlmsg_flags = (nlmsgType == RTM_NEWROUTE)
+    auto* nlh = req.header();
+    nlh->nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
+    nlh->nlmsg_type = nlmsgType;
+    nlh->nlmsg_flags = (nlmsgType == RTM_NEWROUTE)
         ? (NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK)
         : (NLM_F_REQUEST | NLM_F_ACK);
-    req.nlh.nlmsg_seq = seq;
+    nlh->nlmsg_seq = seq;
 
-    req.rtm.rtm_family = (route.prefix.family == net::IpFamily::IPv4) ? AF_INET : AF_INET6;
-    req.rtm.rtm_dst_len = static_cast<uint8_t>(route.prefix.prefixLength);
-    req.rtm.rtm_table = (route.tableId <= 255U) ? static_cast<uint8_t>(route.tableId) : RT_TABLE_UNSPEC;
-    req.rtm.rtm_protocol = RTPROT_BOOT;
-    req.rtm.rtm_scope = RT_SCOPE_UNIVERSE;
-    req.rtm.rtm_type = route.routeType;
+    auto* rtm = req.payload<rtmsg>();
+    rtm->rtm_family = (route.prefix.family == net::IpFamily::IPv4) ? AF_INET : AF_INET6;
+    rtm->rtm_dst_len = static_cast<uint8_t>(route.prefix.prefixLength);
+    rtm->rtm_table = (route.tableId <= 255U) ? static_cast<uint8_t>(route.tableId) : RT_TABLE_UNSPEC;
+    rtm->rtm_protocol = RTPROT_BOOT;
+    rtm->rtm_scope = (route.routeType == RTN_UNREACHABLE)
+        ? RT_SCOPE_UNIVERSE
+        : (route.gateway.has_value() ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK);
+    rtm->rtm_type = route.routeType;
 
+    bool attrOk = true;
     if (route.tableId > 255U) {
-        addAttr(&req.nlh, sizeof(req), RTA_TABLE, &route.tableId, sizeof(route.tableId));
+        attrOk &= req.addAttr(RTA_TABLE, &route.tableId, sizeof(route.tableId));
     }
     if (route.prefix.prefixLength > 0) {
         const QByteArray dst = addressBytes(route.prefix.network, route.prefix.family);
-        addAttr(&req.nlh, sizeof(req), RTA_DST, dst.constData(), static_cast<size_t>(dst.size()));
+        attrOk &= req.addAttr(RTA_DST, dst.constData(), static_cast<size_t>(dst.size()));
     }
-    if (route.gateway.has_value()) {
+    if (route.gateway.has_value() && !route.gateway->isNull()) {
         const QByteArray gw = addressBytes(*route.gateway, route.prefix.family);
-        addAttr(&req.nlh, sizeof(req), RTA_GATEWAY, gw.constData(), static_cast<size_t>(gw.size()));
+        attrOk &= req.addAttr(RTA_GATEWAY, gw.constData(), static_cast<size_t>(gw.size()));
     }
     if (route.ifIndex > 0) {
         const uint32_t oif = static_cast<uint32_t>(route.ifIndex);
-        addAttr(&req.nlh, sizeof(req), RTA_OIF, &oif, sizeof(oif));
+        attrOk &= req.addAttr(RTA_OIF, &oif, sizeof(oif));
     }
     if (route.priority > 0) {
-        addAttr(&req.nlh, sizeof(req), RTA_PRIORITY, &route.priority, sizeof(route.priority));
+        attrOk &= req.addAttr(RTA_PRIORITY, &route.priority, sizeof(route.priority));
+    }
+    if (!attrOk) {
+        return std::unexpected(u"Netlink buffer overflow building route message"_s);
     }
 
     sockaddr_nl kernel{};
     kernel.nl_family = AF_NETLINK;
-    if (::sendto(m_nlFd, &req, req.nlh.nlmsg_len, 0,
+    if (::sendto(m_nlFd, req.bytes.data(), nlh->nlmsg_len, 0,
                  reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) < 0) {
         return std::unexpected(u"Netlink route syscall failed: %1"_s.arg(
             QString::fromLocal8Bit(std::strerror(errno))));
@@ -450,59 +553,60 @@ std::expected<void, QString> NetlinkRouteManager::sendRouteChange(
     return readNetlinkAck(m_nlFd, seq, nlmsgType == RTM_DELROUTE);
 }
 
-std::expected<void, QString> NetlinkRouteManager::sendRuleChange(
+std::expected<bool, QString> NetlinkRouteManager::sendRuleChange(
     uint16_t nlmsgType,
     const InstalledRule& rule) {
     if (auto ok = ensureSocket(); !ok) {
         return std::unexpected(ok.error());
     }
 
-    struct {
-        nlmsghdr nlh;
-        fib_rule_hdr frh;
-        char buf[256];
-    } req{};
-
+    NetlinkPacket<512> req;
     const uint32_t seq = m_seq++;
-    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(fib_rule_hdr));
-    req.nlh.nlmsg_type = nlmsgType;
-    req.nlh.nlmsg_flags = (nlmsgType == RTM_NEWRULE)
+    auto* nlh = req.header();
+    nlh->nlmsg_len = NLMSG_LENGTH(sizeof(fib_rule_hdr));
+    nlh->nlmsg_type = nlmsgType;
+    nlh->nlmsg_flags = (nlmsgType == RTM_NEWRULE)
         ? (NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK)
         : (NLM_F_REQUEST | NLM_F_ACK);
-    req.nlh.nlmsg_seq = seq;
+    nlh->nlmsg_seq = seq;
 
-    req.frh.family = rule.family;
-    req.frh.action = FR_ACT_TO_TBL;
-    req.frh.table = (rule.tableId <= 255U) ? static_cast<uint8_t>(rule.tableId) : RT_TABLE_UNSPEC;
+    auto* frh = req.payload<fib_rule_hdr>();
+    frh->family = rule.family;
+    frh->action = FR_ACT_TO_TBL;
+    frh->table = (rule.tableId <= 255U) ? static_cast<uint8_t>(rule.tableId) : RT_TABLE_UNSPEC;
     if (rule.invert) {
-        req.frh.flags |= FIB_RULE_INVERT;
+        frh->flags |= FIB_RULE_INVERT;
     }
 
+    bool attrOk = true;
     if (rule.tableId > 255U) {
-        addAttr(&req.nlh, sizeof(req), FRA_TABLE, &rule.tableId, sizeof(rule.tableId));
+        attrOk &= req.addAttr(FRA_TABLE, &rule.tableId, sizeof(rule.tableId));
     }
     if (rule.priority > 0) {
-        addAttr(&req.nlh, sizeof(req), FRA_PRIORITY, &rule.priority, sizeof(rule.priority));
+        attrOk &= req.addAttr(FRA_PRIORITY, &rule.priority, sizeof(rule.priority));
     }
     if (rule.fwmark.has_value()) {
         const uint32_t mark = *rule.fwmark;
-        addAttr(&req.nlh, sizeof(req), FRA_FWMARK, &mark, sizeof(mark));
+        attrOk &= req.addAttr(FRA_FWMARK, &mark, sizeof(mark));
         const uint32_t mask = rule.fwmask.value_or(kFwmarkMask);
-        addAttr(&req.nlh, sizeof(req), FRA_FWMASK, &mask, sizeof(mask));
+        attrOk &= req.addAttr(FRA_FWMASK, &mask, sizeof(mask));
     }
     if (rule.suppressPrefixLen.has_value()) {
         const uint32_t sup = *rule.suppressPrefixLen;
-        addAttr(&req.nlh, sizeof(req), FRA_SUPPRESS_PREFIXLEN, &sup, sizeof(sup));
+        attrOk &= req.addAttr(FRA_SUPPRESS_PREFIXLEN, &sup, sizeof(sup));
     }
     if (rule.dstPrefix.has_value()) {
-        req.frh.dst_len = static_cast<uint8_t>(rule.dstPrefix->prefixLength);
+        frh->dst_len = static_cast<uint8_t>(rule.dstPrefix->prefixLength);
         const QByteArray dst = addressBytes(rule.dstPrefix->network, rule.dstPrefix->family);
-        addAttr(&req.nlh, sizeof(req), FRA_DST, dst.constData(), static_cast<size_t>(dst.size()));
+        attrOk &= req.addAttr(FRA_DST, dst.constData(), static_cast<size_t>(dst.size()));
+    }
+    if (!attrOk) {
+        return std::unexpected(u"Netlink buffer overflow building FIB rule message"_s);
     }
 
     sockaddr_nl kernel{};
     kernel.nl_family = AF_NETLINK;
-    if (::sendto(m_nlFd, &req, req.nlh.nlmsg_len, 0,
+    if (::sendto(m_nlFd, req.bytes.data(), nlh->nlmsg_len, 0,
                  reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) < 0) {
         return std::unexpected(u"Netlink FIB rule syscall failed: %1"_s.arg(
             QString::fromLocal8Bit(std::strerror(errno))));
@@ -512,72 +616,108 @@ std::expected<void, QString> NetlinkRouteManager::sendRuleChange(
 }
 
 std::expected<void, QString> NetlinkRouteManager::installRouteTracked(const InstalledRoute& route) {
-    if (auto res = sendRouteChange(RTM_NEWROUTE, route); !res) {
-        return res;
+    auto res = sendRouteChange(RTM_NEWROUTE, route);
+    if (!res) {
+        return std::unexpected(res.error());
     }
-    m_installedRoutes.append(route);
+    if (*res) {
+        m_installedRoutes.append(route);
+    }
     return {};
 }
 
 std::expected<void, QString> NetlinkRouteManager::installRuleTracked(const InstalledRule& rule) {
-    if (auto res = sendRuleChange(RTM_NEWRULE, rule); !res) {
-        return res;
+    auto res = sendRuleChange(RTM_NEWRULE, rule);
+    if (!res) {
+        return std::unexpected(res.error());
     }
-    m_installedRules.append(rule);
+    if (*res) {
+        m_installedRules.append(rule);
+    }
     return {};
 }
 
 std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const PolicyRoutingConfig& config) {
-    // Ensure clean state when reconfiguring split tunneling live
-    rollbackAllRoutes();
+    // Ensure clean state when reconfiguring split tunneling live (preserve interface sysctls until full rollback)
+    for (qsizetype i = m_installedRules.size() - 1; i >= 0; --i) {
+        (void)sendRuleChange(RTM_DELRULE, m_installedRules[i]);
+    }
+    m_installedRules.clear();
+    for (qsizetype i = m_installedRoutes.size() - 1; i >= 0; --i) {
+        (void)sendRouteChange(RTM_DELROUTE, m_installedRoutes[i]);
+    }
+    m_installedRoutes.clear();
 
-    // 1. Discover real physical gateway (skipping amn0 / wg / tun) and populate Bypass Table 200
-    const auto physV4 = physicalDefaultGateway(net::IpFamily::IPv4);
-    const auto physV6 = physicalDefaultGateway(net::IpFamily::IPv6);
+    auto failAndRollback = [&](const QString& err) -> std::expected<void, QString> {
+        rollbackAllRoutes();
+        return std::unexpected(err);
+    };
+
+    // 1. Discover real physical gateway (skipping tunnel & down interfaces) and populate Bypass Table 200
+    const auto physV4 = physicalDefaultGateway(net::IpFamily::IPv4, config.tunnelIfIndex);
+    const auto physV6 = physicalDefaultGateway(net::IpFamily::IPv6, config.tunnelIfIndex);
 
     if (physV4) {
         relaxStrictRpFilter(physV4->ifName);
         InstalledRoute def4;
         def4.prefix = *net::parsePrefix(u"0.0.0.0/0"_s);
-        def4.gateway = physV4->gateway;
+        if (!physV4->gateway.isNull()) {
+            def4.gateway = physV4->gateway;
+        }
         def4.ifIndex = physV4->ifIndex;
         def4.tableId = kBypassTableId;
         if (auto r = installRouteTracked(def4); !r) {
-            return std::unexpected(u"Failed to install IPv4 bypass table route: %1"_s.arg(r.error()));
+            return failAndRollback(u"Failed to install IPv4 bypass table route: %1"_s.arg(r.error()));
         }
-        log::info(u"Route"_s, u"Bypass table %1 -> via %2 dev %3"_s
+        log::info(u"Route"_s, u"Bypass table %1 -> %2 dev %3"_s
                                   .arg(kBypassTableId)
-                                  .arg(physV4->gateway.toString(), physV4->ifName));
+                                  .arg(physV4->gateway.isNull() ? u"on-link"_s : (u"via "_s + physV4->gateway.toString()),
+                                       physV4->ifName));
     }
 
     if (physV6) {
         InstalledRoute def6;
         def6.prefix = *net::parsePrefix(u"::/0"_s);
-        def6.gateway = physV6->gateway;
+        if (!physV6->gateway.isNull()) {
+            def6.gateway = physV6->gateway;
+        }
         def6.ifIndex = physV6->ifIndex;
         def6.tableId = kBypassTableId;
-        (void)installRouteTracked(def6);
+        if (auto r6 = installRouteTracked(def6); !r6) {
+            log::warning(u"Route"_s, u"IPv6 bypass route warning: %1"_s.arg(r6.error()));
+        }
     }
 
-    // 2. Populate Tunnel Table 51820 with Tunnel AllowedIPs
+    // In IncludeOnly app-split mode, enable route_localnet on tunnel so DNAT from 127.0.0.53 -> tunnel DNS works
+    if (config.mode == ipc::SplitTunnelMode::IncludeOnly && config.hasAppRules && !config.tunnelIfName.isEmpty()) {
+        saveAndWriteSysctl(
+            u"/proc/sys/net/ipv4/conf/%1/route_localnet"_s.arg(sysctlIfaceName(config.tunnelIfName)), "1\n");
+    }
+
+    // 2. Populate Tunnel Table 51820 with Tunnel AllowedIPs (skip IPv6 if tunnel has no IPv6 address!)
     bool hasIpv4Default = false;
     bool hasIpv6Default = false;
+    QList<net::IpPrefix> parsedAllowed;
     for (const QString& cidr : config.tunnelAllowedCidrs) {
-        auto parsed = net::parsePrefix(cidr);
-        if (!parsed) {
-            continue;
+        if (auto parsed = net::parsePrefix(cidr)) {
+            if (parsed->family == net::IpFamily::IPv6 && !config.tunnelHasIpv6) {
+                continue;
+            }
+            parsedAllowed.append(*parsed);
         }
-        if (parsed->isDefaultRoute()) {
-            if (parsed->family == net::IpFamily::IPv4) hasIpv4Default = true;
-            if (parsed->family == net::IpFamily::IPv6) hasIpv6Default = true;
+    }
+    for (const auto& parsed : net::mergePrefixes(parsedAllowed)) {
+        if (parsed.isDefaultRoute()) {
+            if (parsed.family == net::IpFamily::IPv4) hasIpv4Default = true;
+            if (parsed.family == net::IpFamily::IPv6) hasIpv6Default = true;
         }
         InstalledRoute r;
-        r.prefix = *parsed;
+        r.prefix = parsed;
         r.ifIndex = config.tunnelIfIndex;
         r.tableId = kTunnelTableId;
         if (auto res = installRouteTracked(r); !res) {
-            return std::unexpected(u"Failed to add tunnel route %1 to table %2: %3"_s
-                                       .arg(cidr)
+            return failAndRollback(u"Failed to add tunnel route %1 to table %2: %3"_s
+                                       .arg(parsed.toString())
                                        .arg(kTunnelTableId)
                                        .arg(res.error()));
         }
@@ -589,7 +729,9 @@ std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const Polic
         dropV6.prefix = *net::parsePrefix(u"::/0"_s);
         dropV6.tableId = kTunnelTableId;
         dropV6.routeType = RTN_UNREACHABLE;
-        (void)installRouteTracked(dropV6);
+        if (auto r = installRouteTracked(dropV6); !r) {
+            log::warning(u"Route"_s, u"IPv6 leak-block unreachable route warning: %1"_s.arg(r.error()));
+        }
     }
 
     // 3. Install FIB policy rules per address family with lower-16-bit fwmask (0x0000ffff)
@@ -598,7 +740,6 @@ std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const Polic
         const bool hasPhys = (fam == AF_INET) ? physV4.has_value() : physV6.has_value();
 
         // Prio 90: Keep local LAN/connected subnets (/2../32) from main while suppressing /0 and /1
-        // Installed BEFORE app bypass/tunnel rules so LAN access works for both VPN and split apps.
         if (config.bypassLan) {
             InstalledRule localMain;
             localMain.family = fam;
@@ -608,7 +749,7 @@ std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const Polic
             if (auto r = installRuleTracked(localMain); !r) return r;
         }
 
-        // Prio 100 (ExcludeListed): Bypassed apps (cgroup v2 -> nftables mark 0x4c54) -> Bypass Table 200
+        // Prio 100 (ExcludeListed): Bypassed apps (mark 0x4c54) -> Bypass Table 200
         if (hasPhys && config.mode == ipc::SplitTunnelMode::ExcludeListed && config.hasAppRules) {
             InstalledRule appBypassRule;
             appBypassRule.family = fam;
@@ -619,7 +760,7 @@ std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const Polic
             if (auto r = installRuleTracked(appBypassRule); !r) return r;
         }
 
-        // Prio 105 (IncludeOnly): Included apps (cgroup v2 -> nftables mark 0x4c55) -> Tunnel Table 51820
+        // Prio 105 (IncludeOnly): Included apps (mark 0x4c55) -> Tunnel Table 51820
         if (config.mode == ipc::SplitTunnelMode::IncludeOnly && config.hasAppRules) {
             InstalledRule appTunnelRule;
             appTunnelRule.family = fam;
@@ -641,30 +782,41 @@ std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const Polic
             if (auto r = installRuleTracked(transportRule); !r) return r;
 
             // Prio 120: Explicit excluded CIDRs (server endpoint + ExcludeListed CIDRs/domains) -> Bypass Table 200
+            QList<net::IpPrefix> exclPrefixes;
             for (const QString& excl : config.excludedCidrs) {
-                auto p = net::parsePrefix(excl);
-                if (!p || p->family != ipFam) continue;
+                if (auto p = net::parsePrefix(excl); p && p->family == ipFam && !p->isDefaultRoute()) {
+                    exclPrefixes.append(*p);
+                }
+            }
+            for (const auto& p : net::mergePrefixes(exclPrefixes)) {
                 InstalledRule exclRule;
                 exclRule.family = fam;
                 exclRule.priority = 120;
                 exclRule.tableId = kBypassTableId;
-                exclRule.dstPrefix = *p;
-                (void)installRuleTracked(exclRule);
+                exclRule.dstPrefix = p;
+                if (auto r = installRuleTracked(exclRule); !r) {
+                    log::warning(u"Route"_s, u"Excluded CIDR rule %1 warning: %2"_s.arg(p.toString(), r.error()));
+                }
             }
         }
 
         if (config.mode == ipc::SplitTunnelMode::IncludeOnly) {
             // Prio 130 (IncludeOnly): Explicitly included CIDRs/domains -> Tunnel Table 51820
-            // Everything else falls through to RT_TABLE_MAIN (direct physical NIC).
+            QList<net::IpPrefix> inclPrefixes;
             for (const QString& incl : config.includedCidrs) {
-                auto p = net::parsePrefix(incl);
-                if (!p || p->family != ipFam) continue;
+                if (auto p = net::parsePrefix(incl); p && p->family == ipFam && !p->isDefaultRoute()) {
+                    inclPrefixes.append(*p);
+                }
+            }
+            for (const auto& p : net::mergePrefixes(inclPrefixes)) {
                 InstalledRule inclRule;
                 inclRule.family = fam;
                 inclRule.priority = 130;
                 inclRule.tableId = kTunnelTableId;
-                inclRule.dstPrefix = *p;
-                (void)installRuleTracked(inclRule);
+                inclRule.dstPrefix = p;
+                if (auto r = installRuleTracked(inclRule); !r) {
+                    log::warning(u"Route"_s, u"Included CIDR rule %1 warning: %2"_s.arg(p.toString(), r.error()));
+                }
             }
             return {};
         }
@@ -681,10 +833,12 @@ std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const Polic
     };
 
     if (auto r4 = installFamilyRules(AF_INET); !r4) {
-        return std::unexpected(u"IPv4 policy routing setup failed: %1"_s.arg(r4.error()));
+        return failAndRollback(u"IPv4 policy routing setup failed: %1"_s.arg(r4.error()));
     }
     if (hasIpv6Default || config.blockIpv6Leaks) {
-        (void)installFamilyRules(AF_INET6);
+        if (auto r6 = installFamilyRules(AF_INET6); !r6) {
+            log::warning(u"Route"_s, u"IPv6 policy routing warning: %1"_s.arg(r6.error()));
+        }
     }
 
     const QString modeName = (config.mode == ipc::SplitTunnelMode::IncludeOnly)
@@ -698,36 +852,209 @@ std::expected<void, QString> NetlinkRouteManager::setupPolicyRouting(const Polic
     return {};
 }
 
-std::expected<void, QString> NetlinkRouteManager::addExclusionRoute(const net::IpPrefix& prefix) {
-    auto gw = physicalDefaultGateway(prefix.family);
-    if (!gw) {
-        return std::unexpected(gw.error());
+void NetlinkRouteManager::cleanupStaleLetheRouting() {
+    if (!ensureSocket()) {
+        return;
     }
 
-    InstalledRoute route;
-    route.prefix = prefix;
-    route.gateway = gw->gateway;
-    route.ifIndex = gw->ifIndex;
-    route.priority = 0;
-    route.tableId = RT_TABLE_MAIN;
-    return installRouteTracked(route);
-}
+    auto flushRulesForFamily = [&](uint8_t fam) {
+        NetlinkPacket<128> req;
+        const uint32_t seq = m_seq++;
+        auto* nlh = req.header();
+        nlh->nlmsg_len = NLMSG_LENGTH(sizeof(fib_rule_hdr));
+        nlh->nlmsg_type = RTM_GETRULE;
+        nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        nlh->nlmsg_seq = seq;
+        req.payload<fib_rule_hdr>()->family = fam;
 
-std::expected<void, QString> NetlinkRouteManager::addTunnelRoute(const net::IpPrefix& prefix, int ifIndex) {
-    if (prefix.isDefaultRoute()) {
-        const auto [lo, hi] = prefix.splitHalves();
-        if (auto r1 = addTunnelRoute(lo, ifIndex); !r1) {
-            return r1;
+        sockaddr_nl kernel{};
+        kernel.nl_family = AF_NETLINK;
+        if (::sendto(m_nlFd, req.bytes.data(), nlh->nlmsg_len, 0,
+                     reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) < 0) {
+            return;
         }
-        return addTunnelRoute(hi, ifIndex);
-    }
 
-    InstalledRoute route;
-    route.prefix = prefix;
-    route.ifIndex = ifIndex;
-    route.priority = 1;
-    route.tableId = RT_TABLE_MAIN;
-    return installRouteTracked(route);
+        QList<InstalledRule> stale;
+        std::array<char, 32768> buf{};
+        bool done = false;
+        while (!done) {
+            sockaddr_nl src{};
+            socklen_t srcLen = sizeof(src);
+            ssize_t n = ::recvfrom(m_nlFd, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&src), &srcLen);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            if (src.nl_pid != 0) continue;
+            for (auto* msg = reinterpret_cast<nlmsghdr*>(buf.data());
+                 NLMSG_OK(msg, static_cast<size_t>(n));
+                 msg = NLMSG_NEXT(msg, n)) {
+                if (msg->nlmsg_seq != seq) continue;
+                if (msg->nlmsg_type == NLMSG_DONE || msg->nlmsg_type == NLMSG_ERROR) {
+                    done = true;
+                    break;
+                }
+                if (msg->nlmsg_type != RTM_NEWRULE) continue;
+                const auto* frh = reinterpret_cast<const fib_rule_hdr*>(NLMSG_DATA(msg));
+                uint32_t tableId = frh->table;
+                uint32_t prio = 0;
+                std::optional<uint32_t> fwmark;
+                std::optional<uint32_t> fwmask;
+                std::optional<uint32_t> suppress;
+                std::optional<net::IpPrefix> dst;
+
+                int attrLen = static_cast<int>(msg->nlmsg_len - NLMSG_LENGTH(sizeof(fib_rule_hdr)));
+                const auto* rta = reinterpret_cast<const rtattr*>(
+                    reinterpret_cast<const char*>(frh) + NLMSG_ALIGN(sizeof(fib_rule_hdr)));
+                for (; RTA_OK(rta, attrLen); rta = RTA_NEXT(rta, attrLen)) {
+                    if (rta->rta_type == FRA_TABLE && RTA_PAYLOAD(rta) == 4) {
+                        std::memcpy(&tableId, RTA_DATA(rta), 4);
+                    } else if (rta->rta_type == FRA_PRIORITY && RTA_PAYLOAD(rta) == 4) {
+                        std::memcpy(&prio, RTA_DATA(rta), 4);
+                    } else if (rta->rta_type == FRA_FWMARK && RTA_PAYLOAD(rta) == 4) {
+                        uint32_t v = 0;
+                        std::memcpy(&v, RTA_DATA(rta), 4);
+                        fwmark = v;
+                    } else if (rta->rta_type == FRA_FWMASK && RTA_PAYLOAD(rta) == 4) {
+                        uint32_t v = 0;
+                        std::memcpy(&v, RTA_DATA(rta), 4);
+                        fwmask = v;
+                    } else if (rta->rta_type == FRA_SUPPRESS_PREFIXLEN && RTA_PAYLOAD(rta) == 4) {
+                        uint32_t v = 0;
+                        std::memcpy(&v, RTA_DATA(rta), 4);
+                        suppress = v;
+                    } else if (rta->rta_type == FRA_DST) {
+                        net::IpPrefix p;
+                        p.prefixLength = frh->dst_len;
+                        if (fam == AF_INET && RTA_PAYLOAD(rta) == 4) {
+                            uint32_t v4 = 0;
+                            std::memcpy(&v4, RTA_DATA(rta), 4);
+                            p.family = net::IpFamily::IPv4;
+                            p.network = QHostAddress(ntohl(v4));
+                            dst = p;
+                        } else if (fam == AF_INET6 && RTA_PAYLOAD(rta) == 16) {
+                            Q_IPV6ADDR v6{};
+                            std::memcpy(v6.c, RTA_DATA(rta), 16);
+                            p.family = net::IpFamily::IPv6;
+                            p.network = QHostAddress(v6);
+                            dst = p;
+                        }
+                    }
+                }
+
+                const bool isLetheTable = (tableId == kBypassTableId || tableId == kTunnelTableId);
+                const bool isLetheSuppress = (tableId == RT_TABLE_MAIN && prio == 90 && suppress.value_or(0) == 1);
+                if (isLetheTable || isLetheSuppress) {
+                    InstalledRule ir;
+                    ir.family = fam;
+                    ir.priority = prio;
+                    ir.tableId = tableId;
+                    ir.fwmark = fwmark;
+                    ir.fwmask = fwmask;
+                    ir.invert = (frh->flags & FIB_RULE_INVERT) != 0;
+                    ir.suppressPrefixLen = suppress;
+                    ir.dstPrefix = dst;
+                    stale.append(ir);
+                }
+            }
+        }
+        for (const auto& rule : stale) {
+            (void)sendRuleChange(RTM_DELRULE, rule);
+        }
+    };
+
+    auto flushRoutesForFamily = [&](uint8_t fam) {
+        NetlinkPacket<128> req;
+        const uint32_t seq = m_seq++;
+        auto* nlh = req.header();
+        nlh->nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
+        nlh->nlmsg_type = RTM_GETROUTE;
+        nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        nlh->nlmsg_seq = seq;
+        req.payload<rtmsg>()->rtm_family = fam;
+
+        sockaddr_nl kernel{};
+        kernel.nl_family = AF_NETLINK;
+        if (::sendto(m_nlFd, req.bytes.data(), nlh->nlmsg_len, 0,
+                     reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) < 0) {
+            return;
+        }
+
+        QList<InstalledRoute> stale;
+        std::array<char, 32768> buf{};
+        bool done = false;
+        while (!done) {
+            sockaddr_nl src{};
+            socklen_t srcLen = sizeof(src);
+            ssize_t n = ::recvfrom(m_nlFd, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&src), &srcLen);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            if (src.nl_pid != 0) continue;
+            for (auto* msg = reinterpret_cast<nlmsghdr*>(buf.data());
+                 NLMSG_OK(msg, static_cast<size_t>(n));
+                 msg = NLMSG_NEXT(msg, n)) {
+                if (msg->nlmsg_seq != seq) continue;
+                if (msg->nlmsg_type == NLMSG_DONE || msg->nlmsg_type == NLMSG_ERROR) {
+                    done = true;
+                    break;
+                }
+                if (msg->nlmsg_type != RTM_NEWROUTE) continue;
+                const auto* rm = reinterpret_cast<const rtmsg*>(NLMSG_DATA(msg));
+                uint32_t tableId = rm->rtm_table;
+                InstalledRoute ir;
+                ir.prefix.family = (fam == AF_INET) ? net::IpFamily::IPv4 : net::IpFamily::IPv6;
+                ir.prefix.prefixLength = rm->rtm_dst_len;
+                ir.routeType = rm->rtm_type;
+
+                int attrLen = static_cast<int>(RTM_PAYLOAD(msg));
+                for (const auto* rta = RTM_RTA(rm); RTA_OK(rta, attrLen); rta = RTA_NEXT(rta, attrLen)) {
+                    if (rta->rta_type == RTA_TABLE && RTA_PAYLOAD(rta) == 4) {
+                        std::memcpy(&tableId, RTA_DATA(rta), 4);
+                    } else if (rta->rta_type == RTA_OIF && RTA_PAYLOAD(rta) == 4) {
+                        std::memcpy(&ir.ifIndex, RTA_DATA(rta), 4);
+                    } else if (rta->rta_type == RTA_PRIORITY && RTA_PAYLOAD(rta) == 4) {
+                        std::memcpy(&ir.priority, RTA_DATA(rta), 4);
+                    } else if (rta->rta_type == RTA_DST) {
+                        if (fam == AF_INET && RTA_PAYLOAD(rta) == 4) {
+                            uint32_t v4 = 0;
+                            std::memcpy(&v4, RTA_DATA(rta), 4);
+                            ir.prefix.network = QHostAddress(ntohl(v4));
+                        } else if (fam == AF_INET6 && RTA_PAYLOAD(rta) == 16) {
+                            Q_IPV6ADDR v6{};
+                            std::memcpy(v6.c, RTA_DATA(rta), 16);
+                            ir.prefix.network = QHostAddress(v6);
+                        }
+                    } else if (rta->rta_type == RTA_GATEWAY) {
+                        if (fam == AF_INET && RTA_PAYLOAD(rta) == 4) {
+                            uint32_t v4 = 0;
+                            std::memcpy(&v4, RTA_DATA(rta), 4);
+                            ir.gateway = QHostAddress(ntohl(v4));
+                        } else if (fam == AF_INET6 && RTA_PAYLOAD(rta) == 16) {
+                            Q_IPV6ADDR v6{};
+                            std::memcpy(v6.c, RTA_DATA(rta), 16);
+                            ir.gateway = QHostAddress(v6);
+                        }
+                    }
+                }
+                if (tableId == kBypassTableId || tableId == kTunnelTableId) {
+                    ir.tableId = tableId;
+                    stale.append(ir);
+                }
+            }
+        }
+        for (const auto& route : stale) {
+            (void)sendRouteChange(RTM_DELROUTE, route);
+        }
+    };
+
+    flushRulesForFamily(AF_INET);
+    flushRulesForFamily(AF_INET6);
+    flushRoutesForFamily(AF_INET);
+    flushRoutesForFamily(AF_INET6);
 }
 
 void NetlinkRouteManager::rollbackAllRoutes() {
@@ -740,6 +1067,8 @@ void NetlinkRouteManager::rollbackAllRoutes() {
         (void)sendRouteChange(RTM_DELROUTE, m_installedRoutes[i]);
     }
     m_installedRoutes.clear();
+
+    restoreSavedSysctls();
 }
 
 } // namespace lethe::daemon

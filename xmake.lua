@@ -46,8 +46,17 @@ end
 
 add_defines("LETHE_VERSION_STR=\"0.1.0\"", "QT_NO_CAST_FROM_ASCII", "QT_NO_CAST_TO_ASCII")
 
-add_cxxflags("-Wall", "-Wextra", "-Wpedantic", "-Wno-unused-parameter", {tools = {"clang"}})
-add_ldflags("-fuse-ld=mold", {force = true})
+add_cxxflags("-Wall", "-Wextra", "-Wpedantic", "-Wno-unused-parameter", {tools = {"clang", "gcc"}})
+
+option("use_mold")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Link using mold when available on the host")
+option_end()
+
+if has_config("use_mold") then
+    add_ldflags("-fuse-ld=mold", {force = true})
+end
 
 if is_mode("release") then
     set_optimize("fastest")
@@ -103,6 +112,7 @@ rule("lethe.lrelease")
         if qt and qt.bindir then table.insert(search_dirs, qt.bindir) end
         if qt and qt.libexecdir then table.insert(search_dirs, qt.libexecdir) end
         table.insert(search_dirs, "/usr/lib/qt6/bin")
+        table.insert(search_dirs, "/usr/bin")
         local lrelease = find_file("lrelease", search_dirs)
         assert(lrelease, "Qt6 lrelease not found")
         local tsfile = path.join(os.projectdir(), "client/translations/lethe_ru.ts")
@@ -110,7 +120,9 @@ rule("lethe.lrelease")
         os.mkdir(outdir)
         local outfile = path.join(outdir, "lethe_ru.qm")
         if os.isfile(tsfile) and (not os.isfile(outfile) or os.mtime(tsfile) > os.mtime(outfile)) then
-            os.vrunv(lrelease, {tsfile, "-qm", outfile})
+            local tmpfile = outfile .. "." .. target:name() .. ".tmp"
+            os.vrunv(lrelease, {tsfile, "-qm", tmpfile})
+            os.mv(tmpfile, outfile)
         end
     end)
 rule_end()

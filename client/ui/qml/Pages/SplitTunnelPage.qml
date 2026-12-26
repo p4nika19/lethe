@@ -9,7 +9,19 @@ Item {
     id: page
     signal pickProcessRequested()
 
-    property string nftPreview: App.previewNftablesScript()
+    property string nftPreview: ""
+
+    function refreshPreview() {
+        if (page.visible) {
+            nftPreview = App.previewNftablesScript()
+        }
+    }
+
+    onVisibleChanged: {
+        if (visible) refreshPreview()
+    }
+
+    Component.onCompleted: refreshPreview()
 
     FileDialog {
         id: browseAppDialog
@@ -19,10 +31,53 @@ Item {
         onAccepted: App.addExcludedAppUrl(selectedFile)
     }
 
+    // Regenerate nftables preview ONLY when firewall/split/connection state actually changes while visible
     Connections {
         target: App
-        function onSettingsChanged() { page.nftPreview = App.previewNftablesScript() }
-        function onSelectedProfileChanged() { page.nftPreview = App.previewNftablesScript() }
+        function onSplitFirewallChanged() { page.refreshPreview() }
+        function onConnectionStateChanged() { page.refreshPreview() }
+    }
+
+    component RuleChip: Rectangle {
+        property string labelText: ""
+        property real maxWidth: 260
+        signal removeClicked()
+
+        height: 26
+        width: Math.min(chipRow.implicitWidth + 14, Math.max(80, maxWidth))
+        radius: LetheTheme.radiusSm
+        color: LetheTheme.bgElevated
+        border.width: 1
+        border.color: LetheTheme.borderSubtle
+
+        RowLayout {
+            id: chipRow
+            anchors.fill: parent
+            anchors.leftMargin: 8
+            anchors.rightMargin: 4
+            spacing: 4
+
+            Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: labelText
+                font.family: LetheTheme.fontMono
+                font.pixelSize: 11
+                color: LetheTheme.textPrimary
+                elide: Text.ElideMiddle
+            }
+
+            LetheButton {
+                compact: true
+                Layout.preferredWidth: 18
+                Layout.preferredHeight: 18
+                variant: "ghost"
+                iconName: "close"
+                text: ""
+                tooltipText: qsTr("Remove")
+                onClicked: removeClicked()
+            }
+        }
     }
 
     ColumnLayout {
@@ -32,25 +87,33 @@ Item {
 
         RowLayout {
             Layout.fillWidth: true
-            Column {
+            spacing: 12
+
+            ColumnLayout {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 spacing: 2
                 Text {
+                    Layout.fillWidth: true
                     text: qsTr("Split Tunneling & Kill Switch")
                     font.family: LetheTheme.fontSans
                     font.pixelSize: 16
                     font.weight: Font.DemiBold
                     color: LetheTheme.textPrimary
+                    elide: Text.ElideRight
                 }
                 Text {
+                    Layout.fillWidth: true
                     text: qsTr("Selective CIDR/domain/cgroup v2 routing paired with atomic nftables leak protection.")
                     font.family: LetheTheme.fontSans
                     font.pixelSize: 12
                     color: LetheTheme.textSecondary
+                    wrapMode: Text.WordWrap
                 }
             }
 
             LetheBadge {
+                Layout.alignment: Qt.AlignTop
                 text: App.killSwitchArmed ? qsTr("NFTABLES ARMED") : qsTr("FIREWALL STANDBY")
                 tone: App.killSwitchArmed ? "ok" : "neutral"
             }
@@ -74,6 +137,7 @@ Item {
                     anchors.margins: 14
                     clip: true
                     contentWidth: availableWidth
+                    ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
                     ColumnLayout {
                         width: splitScroll.availableWidth
@@ -89,6 +153,8 @@ Item {
                         }
 
                         LetheSegmented {
+                            Layout.fillWidth: true
+                            fillSegments: true
                             model: [qsTr("All Traffic"), qsTr("Include Only"), qsTr("Exclude Listed")]
                             currentIndex: App.splitMode
                             onActivated: function(idx) { App.splitMode = idx }
@@ -124,12 +190,15 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
+                                    spacing: 8
                                     Text {
                                         Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
                                         text: qsTr("Keep local network (LAN) direct")
                                         font.family: LetheTheme.fontSans
                                         font.pixelSize: 12
                                         color: LetheTheme.textPrimary
+                                        wrapMode: Text.WordWrap
                                     }
                                     LetheToggle {
                                         checked: App.splitBypassLan
@@ -144,20 +213,17 @@ Item {
                             Layout.fillWidth: true
                             spacing: 6
 
-                            RowLayout {
+                            Text {
                                 Layout.fillWidth: true
-                                Text {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    text: App.splitMode === 1
-                                        ? qsTr("VPN-ONLY APPLICATIONS (BY EXECUTABLE PATH)")
-                                        : qsTr("EXCLUDED APPLICATIONS (BY EXECUTABLE PATH)")
-                                    font.family: LetheTheme.fontMono
-                                    font.pixelSize: 10
-                                    font.letterSpacing: 0.8
-                                    color: LetheTheme.textMuted
-                                    elide: Text.ElideRight
-                                }
+                                Layout.minimumWidth: 0
+                                text: App.splitMode === 1
+                                    ? qsTr("VPN-ONLY APPLICATIONS (BY EXECUTABLE PATH)")
+                                    : qsTr("EXCLUDED APPLICATIONS (BY EXECUTABLE PATH)")
+                                font.family: LetheTheme.fontMono
+                                font.pixelSize: 10
+                                font.letterSpacing: 0.8
+                                color: LetheTheme.textMuted
+                                elide: Text.ElideRight
                             }
 
                             RowLayout {
@@ -166,6 +232,7 @@ Item {
 
                                 LetheButton {
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
                                     compact: true
                                     variant: "primary"
                                     iconName: "search"
@@ -174,6 +241,7 @@ Item {
                                 }
 
                                 LetheButton {
+                                    Layout.minimumWidth: 0
                                     compact: true
                                     variant: "secondary"
                                     iconName: "upload"
@@ -207,7 +275,17 @@ Item {
                                 }
                             }
 
+                            Text {
+                                visible: App.splitExcludedApps.length === 0
+                                Layout.fillWidth: true
+                                text: qsTr("No applications added yet")
+                                font.family: LetheTheme.fontSans
+                                font.pixelSize: 11
+                                color: LetheTheme.textMuted
+                            }
+
                             ColumnLayout {
+                                visible: App.splitExcludedApps.length > 0
                                 Layout.fillWidth: true
                                 spacing: 4
 
@@ -226,7 +304,7 @@ Item {
                                         RowLayout {
                                             anchors.fill: parent
                                             anchors.leftMargin: 10
-                                            anchors.rightMargin: 8
+                                            anchors.rightMargin: 6
                                             spacing: 8
 
                                             Text {
@@ -247,16 +325,15 @@ Item {
                                                 elide: Text.ElideMiddle
                                             }
 
-                                            Text {
-                                                text: "×"
-                                                font.pixelSize: 14
-                                                color: LetheTheme.textSecondary
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    anchors.margins: -4
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: App.removeExcludedApp(modelData)
-                                                }
+                                            LetheButton {
+                                                compact: true
+                                                Layout.preferredWidth: 22
+                                                Layout.preferredHeight: 22
+                                                variant: "ghost"
+                                                iconName: "close"
+                                                text: ""
+                                                tooltipText: qsTr("Remove")
+                                                onClicked: App.removeExcludedApp(modelData)
                                             }
                                         }
                                     }
@@ -264,7 +341,7 @@ Item {
                             }
                         }
 
-                        Rectangle { Layout.fillWidth: true; height: 1; color: LetheTheme.borderSubtle }
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: LetheTheme.borderSubtle }
 
                         // CIDRs
                         ColumnLayout {
@@ -284,8 +361,9 @@ Item {
                                     elide: Text.ElideRight
                                 }
                                 LetheButton {
+                                    visible: App.splitMode !== 1
                                     compact: true
-                                    implicitHeight: 22
+                                    Layout.preferredHeight: 22
                                     variant: "ghost"
                                     text: qsTr("+ RFC1918 LAN")
                                     onClicked: App.addLanBypassCidrs()
@@ -318,48 +396,23 @@ Item {
                             }
 
                             Flow {
+                                id: cidrFlow
                                 Layout.fillWidth: true
                                 spacing: 6
 
                                 Repeater {
                                     model: App.splitCidrs
-                                    Rectangle {
+                                    RuleChip {
                                         required property string modelData
-                                        height: 24
-                                        width: chipRow.implicitWidth + 14
-                                        radius: LetheTheme.radiusSm
-                                        color: LetheTheme.bgElevated
-                                        border.width: 1
-                                        border.color: LetheTheme.borderSubtle
-
-                                        Row {
-                                            id: chipRow
-                                            anchors.centerIn: parent
-                                            spacing: 6
-                                            Text {
-                                                text: modelData
-                                                font.family: LetheTheme.fontMono
-                                                font.pixelSize: 11
-                                                color: LetheTheme.textPrimary
-                                            }
-                                            Text {
-                                                text: "×"
-                                                font.pixelSize: 12
-                                                color: LetheTheme.textMuted
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    anchors.margins: -4
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: App.removeSplitCidr(modelData)
-                                                }
-                                            }
-                                        }
+                                        labelText: modelData
+                                        maxWidth: cidrFlow.width
+                                        onRemoveClicked: App.removeSplitCidr(modelData)
                                     }
                                 }
                             }
                         }
 
-                        Rectangle { Layout.fillWidth: true; height: 1; color: LetheTheme.borderSubtle }
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: LetheTheme.borderSubtle }
 
                         // Domains
                         ColumnLayout {
@@ -402,48 +455,23 @@ Item {
                             }
 
                             Flow {
+                                id: domainFlow
                                 Layout.fillWidth: true
                                 spacing: 6
 
                                 Repeater {
                                     model: App.splitDomains
-                                    Rectangle {
+                                    RuleChip {
                                         required property string modelData
-                                        height: 24
-                                        width: domRow.implicitWidth + 14
-                                        radius: LetheTheme.radiusSm
-                                        color: LetheTheme.bgElevated
-                                        border.width: 1
-                                        border.color: LetheTheme.borderSubtle
-
-                                        Row {
-                                            id: domRow
-                                            anchors.centerIn: parent
-                                            spacing: 6
-                                            Text {
-                                                text: modelData
-                                                font.family: LetheTheme.fontMono
-                                                font.pixelSize: 11
-                                                color: LetheTheme.textPrimary
-                                            }
-                                            Text {
-                                                text: "×"
-                                                font.pixelSize: 12
-                                                color: LetheTheme.textMuted
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    anchors.margins: -4
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: App.removeSplitDomain(modelData)
-                                                }
-                                            }
-                                        }
+                                        labelText: modelData
+                                        maxWidth: domainFlow.width
+                                        onRemoveClicked: App.removeSplitDomain(modelData)
                                     }
                                 }
                             }
                         }
 
-                        Rectangle { Layout.fillWidth: true; height: 1; color: LetheTheme.borderSubtle }
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: LetheTheme.borderSubtle }
 
                         // Linux cgroup v2 App Split
                         ColumnLayout {
@@ -488,42 +516,17 @@ Item {
                             }
 
                             Flow {
+                                id: cgroupFlow
                                 Layout.fillWidth: true
                                 spacing: 6
 
                                 Repeater {
                                     model: App.splitAppCgroups
-                                    Rectangle {
+                                    RuleChip {
                                         required property string modelData
-                                        height: 24
-                                        width: cgRow.implicitWidth + 14
-                                        radius: LetheTheme.radiusSm
-                                        color: LetheTheme.bgElevated
-                                        border.width: 1
-                                        border.color: LetheTheme.borderSubtle
-
-                                        Row {
-                                            id: cgRow
-                                            anchors.centerIn: parent
-                                            spacing: 6
-                                            Text {
-                                                text: modelData
-                                                font.family: LetheTheme.fontMono
-                                                font.pixelSize: 11
-                                                color: LetheTheme.textPrimary
-                                            }
-                                            Text {
-                                                text: "×"
-                                                font.pixelSize: 12
-                                                color: LetheTheme.textMuted
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    anchors.margins: -4
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: App.removeSplitAppCgroup(modelData)
-                                                }
-                                            }
-                                        }
+                                        labelText: modelData
+                                        maxWidth: cgroupFlow.width
+                                        onRemoveClicked: App.removeSplitAppCgroup(modelData)
                                     }
                                 }
                             }
@@ -556,17 +559,18 @@ Item {
 
                     Repeater {
                         model: [
-                            { title: qsTr("Enable Kill Switch"), desc: qsTr("Atomic nftables inet lethe_guard output policy drop"), prop: "killSwitchEnabled" },
-                            { title: qsTr("Strict Lockdown Mode"), desc: qsTr("Keep non-VPN traffic blocked even after disconnect"), prop: "killSwitchStrict" },
-                            { title: qsTr("Allow Local Network (LAN)"), desc: qsTr("Permit RFC1918, mDNS, and link-local addresses"), prop: "killSwitchAllowLan" },
-                            { title: qsTr("Block IPv6 Leaks"), desc: qsTr("Reject non-loopback IPv6 when tunnel is IPv4-only"), prop: "killSwitchBlockIpv6" },
-                            { title: qsTr("Enforce Tunnel DNS"), desc: qsTr("Reject port 53 TCP/UDP outside tunnel interface"), prop: "killSwitchBlockDns" }
+                            { title: qsTr("Enable Kill Switch"), desc: qsTr("Atomic nftables inet lethe_guard output policy drop"), prop: "killSwitchEnabled", isSub: false },
+                            { title: qsTr("Strict Lockdown Mode"), desc: qsTr("Keep non-VPN traffic blocked even after disconnect"), prop: "killSwitchStrict", isSub: true },
+                            { title: qsTr("Allow Local Network (LAN)"), desc: qsTr("Permit RFC1918, mDNS, and link-local addresses"), prop: "killSwitchAllowLan", isSub: true },
+                            { title: qsTr("Block IPv6 Leaks"), desc: qsTr("Reject non-loopback IPv6 when tunnel is IPv4-only"), prop: "killSwitchBlockIpv6", isSub: true },
+                            { title: qsTr("Enforce Tunnel DNS"), desc: qsTr("Reject port 53/853 TCP/UDP outside tunnel interface"), prop: "killSwitchBlockDns", isSub: true }
                         ]
 
                         RowLayout {
                             required property var modelData
                             Layout.fillWidth: true
                             spacing: 10
+                            opacity: (modelData.isSub && !App.killSwitchEnabled) ? 0.55 : 1.0
 
                             ColumnLayout {
                                 Layout.fillWidth: true
@@ -597,7 +601,7 @@ Item {
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: LetheTheme.borderSubtle }
+                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: LetheTheme.borderSubtle }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -613,7 +617,7 @@ Item {
                         }
                         LetheButton {
                             compact: true
-                            implicitHeight: 22
+                            Layout.preferredHeight: 22
                             variant: "ghost"
                             iconName: "copy"
                             text: qsTr("Copy")
@@ -633,13 +637,15 @@ Item {
                         ScrollView {
                             anchors.fill: parent
                             anchors.margins: 8
+                            ScrollBar.vertical.policy: ScrollBar.AsNeeded
                             TextArea {
                                 readOnly: true
+                                selectByMouse: true
                                 text: page.nftPreview
                                 font.family: LetheTheme.fontMono
                                 font.pixelSize: 11
                                 color: LetheTheme.textSecondary
-                                wrapMode: TextArea.WrapAnywhere
+                                wrapMode: TextArea.WrapAtWordBoundaryOrAnywhere
                                 background: null
                             }
                         }

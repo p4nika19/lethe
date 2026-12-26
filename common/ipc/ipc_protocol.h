@@ -120,6 +120,9 @@ QString systemDaemonSocketPath();
 QString userDaemonSocketPath();
 QStringList candidateSocketPaths();
 
+bool isValidTunnelInterfaceName(QStringView name);
+QString sanitizeCgroupRelPath(QStringView raw);
+
 QByteArray encodeFrame(const QJsonObject& message);
 std::expected<QJsonObject, QString> decodeFrame(const QByteArray& line);
 

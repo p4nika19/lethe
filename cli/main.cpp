@@ -12,12 +12,21 @@
 #include <QFileInfo>
 #include <QTextStream>
 
+#include <termios.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <iostream>
+#include <string>
+
 using namespace Qt::StringLiterals;
 
 namespace {
 
 void printUsage(QTextStream& out) {
     out << "lethe-ctl " << LETHE_VERSION_STR << " — AmneziaWG CLI\n\n"
+        << "Global options:\n"
+        << "  --passphrase <pw>              Vault master passphrase (or set LETHE_VAULT_PASSPHRASE)\n\n"
         << "Commands:\n"
         << "  status                         Show active tunnel telemetry from lethed\n"
         << "  doctor                         Inspect Linux dependencies via lethed\n"
@@ -28,6 +37,70 @@ void printUsage(QTextStream& out) {
         << "  export <name|id> [--uri|--conf] Export profile as vpn:// or .conf\n"
         << "  validate <file|vpn://>         Parse and validate AWG 1.0–3.1 configuration\n"
         << "  keygen [--awg31]               Generate X25519 keypair, PSK, and optional AWG 3.1 params\n";
+}
+
+QString readPassphraseInteractive(QTextStream& err) {
+    err << "Vault passphrase: ";
+    err.flush();
+
+    termios oldt{};
+    const bool hasTerm = (::tcgetattr(STDIN_FILENO, &oldt) == 0);
+    if (hasTerm) {
+        termios newt = oldt;
+        newt.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        (void)::tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+    }
+
+    std::string line;
+    const bool ok = static_cast<bool>(std::getline(std::cin, line));
+    if (hasTerm) {
+        (void)::tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    }
+    err << "\n";
+    err.flush();
+
+    QByteArray raw(line.data(), static_cast<qsizetype>(line.size()));
+    if (!line.empty()) {
+        std::fill(line.begin(), line.end(), '\0');
+        line.clear();
+    }
+    QString passphrase = ok ? QString::fromUtf8(raw) : QString{};
+    lethe::crypto::secureWipe(raw);
+    return passphrase;
+}
+
+bool loadAndUnlockVault(lethe::core::ProfileManager& pm, QString& passphrase, QTextStream& err) {
+    if (auto res = pm.load(); !res) {
+        err << "Vault error: " << (pm.hasLoadError() ? pm.loadError() : res.error()) << "\n";
+        lethe::crypto::secureWipe(passphrase);
+        return false;
+    }
+
+    if (pm.isLocked()) {
+        if (passphrase.isEmpty()) {
+            passphrase = qEnvironmentVariable("LETHE_VAULT_PASSPHRASE");
+        }
+        if (passphrase.isEmpty() && ::isatty(STDIN_FILENO) != 0) {
+            passphrase = readPassphraseInteractive(err);
+        }
+        if (passphrase.isEmpty()) {
+            err << "Vault is passphrase-locked. Pass --passphrase <pw>, set LETHE_VAULT_PASSPHRASE, "
+                << "or run interactively.\n";
+            return false;
+        }
+
+        auto unlockRes = pm.unlock(passphrase);
+        lethe::crypto::secureWipe(passphrase);
+        if (!unlockRes) {
+            err << "Vault unlock failed: "
+                << (pm.hasLoadError() ? pm.loadError() : unlockRes.error()) << "\n";
+            return false;
+        }
+    } else {
+        lethe::crypto::secureWipe(passphrase);
+    }
+
+    return true;
 }
 
 } // namespace
@@ -41,7 +114,32 @@ int main(int argc, char* argv[]) {
     QTextStream out(stdout);
     QTextStream err(stderr);
 
-    const QStringList args = app.arguments();
+    const QStringList rawArgs = app.arguments();
+    QStringList args;
+    args.reserve(rawArgs.size());
+    QString cliPassphrase;
+
+    for (qsizetype i = 0; i < rawArgs.size(); ++i) {
+        if (i > 0 && rawArgs[i] == u"--passphrase"_s) {
+            if (i + 1 >= rawArgs.size()) {
+                err << "Missing value for --passphrase\n";
+                return 2;
+            }
+            cliPassphrase = rawArgs[++i];
+            continue;
+        }
+        if (i > 0 && rawArgs[i].startsWith(u"--passphrase="_s)) {
+            cliPassphrase = rawArgs[i].mid(13);
+            continue;
+        }
+        args.append(rawArgs[i]);
+    }
+
+    struct PassphraseWiper {
+        QString& ref;
+        ~PassphraseWiper() { lethe::crypto::secureWipe(ref); }
+    } passphraseWiper{cliPassphrase};
+
     if (args.size() < 2 || args[1] == u"-h"_s || args[1] == u"--help"_s) {
         printUsage(out);
         return 0;
@@ -65,7 +163,7 @@ int main(int argc, char* argv[]) {
         return std::nullopt;
     };
 
-    const QString cmd = args[1];
+    const QString& cmd = args[1];
 
     if (cmd == u"keygen"_s) {
         auto kp = lethe::crypto::generateKeyPair();
@@ -105,7 +203,7 @@ int main(int argc, char* argv[]) {
             err << "Usage: lethe-ctl validate <file|vpn://>\n";
             return 2;
         }
-        const QString target = args[2];
+        const QString& target = args[2];
         const auto imported = QFileInfo::exists(target)
             ? lethe::core::ConfigImporter::importFromFile(target)
             : lethe::core::ConfigImporter::importFromText(target);
@@ -134,12 +232,7 @@ int main(int argc, char* argv[]) {
 
     if (cmd == u"profiles"_s || cmd == u"import"_s || cmd == u"export"_s) {
         lethe::core::ProfileManager pm;
-        if (auto res = pm.load(); !res) {
-            err << "Vault error: " << res.error() << "\n";
-            return 1;
-        }
-        if (pm.isLocked()) {
-            err << "Vault is passphrase-locked; unlock in Lethe GUI first.\n";
+        if (!loadAndUnlockVault(pm, cliPassphrase, err)) {
             return 1;
         }
 
@@ -162,7 +255,7 @@ int main(int argc, char* argv[]) {
                 err << "Usage: lethe-ctl import <file|vpn://>\n";
                 return 2;
             }
-            const QString target = args[2];
+            const QString& target = args[2];
             const auto imported = QFileInfo::exists(target)
                 ? lethe::core::ConfigImporter::importFromFile(target)
                 : lethe::core::ConfigImporter::importFromText(target);
@@ -171,6 +264,12 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             const auto saved = pm.addProfile(imported->config);
+            if (saved.id.isEmpty()) {
+                err << "Vault save failed: "
+                    << (!pm.lastSaveError().isEmpty() ? pm.lastSaveError() : u"Unknown vault error"_s)
+                    << "\n";
+                return 1;
+            }
             out << "Imported '" << saved.config.name << "' (id=" << saved.id << ", "
                 << lethe::protocol::versionToTag(saved.config.detectVersion()) << ")\n";
             return 0;
@@ -254,12 +353,7 @@ int main(int argc, char* argv[]) {
             return 2;
         }
         lethe::core::ProfileManager pm;
-        if (auto res = pm.load(); !res) {
-            err << "Vault error: " << res.error() << "\n";
-            return 1;
-        }
-        if (pm.isLocked()) {
-            err << "Vault is passphrase-locked. Unlock it in the Lethe GUI first.\n";
+        if (!loadAndUnlockVault(pm, cliPassphrase, err)) {
             return 1;
         }
         auto p = findProfile(pm, args[2]);

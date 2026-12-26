@@ -4,11 +4,32 @@
 #include <QFileInfo>
 #include <QMutexLocker>
 #include <QRegularExpression>
-#include <QTextStream>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace lethe::log {
 
 using namespace Qt::StringLiterals;
+
+namespace {
+
+bool openLogFileSecure(QFile& file, const QString& path) {
+    const QByteArray rawPath = QFile::encodeName(path);
+    const int fd = ::open(rawPath.constData(), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    (void)::fchmod(fd, 0600);
+    if (!file.open(fd, QIODevice::WriteOnly | QIODevice::Append | QIODevice::Unbuffered, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 QString levelToString(Level level) {
     switch (level) {
@@ -62,26 +83,43 @@ void Logger::setLogFilePath(const QString& path) {
     if (m_file.isOpen()) {
         m_file.close();
     }
+    m_logFilePath = path;
     if (path.isEmpty()) {
         return;
     }
     QFileInfo info(path);
     QDir().mkpath(info.absolutePath());
-    m_file.setFileName(path);
-    (void)m_file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text);
+    (void)openLogFileSecure(m_file, path);
+    rotateLogFileIfNeededLocked();
+}
+
+void Logger::rotateLogFileIfNeededLocked() {
+    if (!m_file.isOpen() || m_logFilePath.isEmpty()) {
+        return;
+    }
+    if (m_file.size() < kMaxLogFileBytes) {
+        return;
+    }
+    m_file.close();
+    const QString rotated = m_logFilePath + u".1"_s;
+    QFile::remove(rotated);
+    (void)QFile::rename(m_logFilePath, rotated);
+    (void)openLogFileSecure(m_file, m_logFilePath);
 }
 
 void Logger::setMinimumLevel(Level level) {
-    QMutexLocker locker(&m_mutex);
-    m_minLevel = level;
+    m_minLevel.store(static_cast<int>(level), std::memory_order_relaxed);
 }
 
 Level Logger::minimumLevel() const {
-    QMutexLocker locker(&m_mutex);
-    return m_minLevel;
+    return static_cast<Level>(m_minLevel.load(std::memory_order_relaxed));
 }
 
 void Logger::write(Level level, const QString& component, const QString& message) {
+    if (static_cast<int>(level) < m_minLevel.load(std::memory_order_relaxed)) {
+        return;
+    }
+
     Entry entry;
     entry.timestampMs = QDateTime::currentMSecsSinceEpoch();
     entry.level = level;
@@ -90,20 +128,24 @@ void Logger::write(Level level, const QString& component, const QString& message
 
     {
         QMutexLocker locker(&m_mutex);
-        if (static_cast<int>(level) < static_cast<int>(m_minLevel)) {
+        if (static_cast<int>(level) < m_minLevel.load(std::memory_order_relaxed)) {
             return;
         }
+        entry.seq = m_nextSeq++;
         if (m_entries.size() >= kMaxRingSize) {
             m_entries.remove(0, kMaxRingSize / 4);
         }
         m_entries.append(entry);
 
         if (m_file.isOpen()) {
-            const auto ts = QDateTime::fromMSecsSinceEpoch(entry.timestampMs).toString(Qt::ISODateWithMs);
-            QTextStream stream(&m_file);
-            stream << ts << u" ["_s << levelToString(entry.level) << u"] ["_s << entry.component << u"] "_s
-                   << entry.message << u'\n';
-            stream.flush();
+            rotateLogFileIfNeededLocked();
+            if (m_file.isOpen()) {
+                const auto ts = QDateTime::fromMSecsSinceEpoch(entry.timestampMs).toString(Qt::ISODateWithMs);
+                const QByteArray line = (ts + u" ["_s + levelToString(entry.level) + u"] ["_s
+                                         + entry.component + u"] "_s + entry.message + u'\n')
+                                            .toUtf8();
+                (void)m_file.write(line);
+            }
         }
     }
 

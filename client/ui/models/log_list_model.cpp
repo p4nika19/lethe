@@ -2,7 +2,18 @@
 
 #include <QDateTime>
 
+#include <algorithm>
+
 namespace lethe::ui {
+
+using namespace Qt::StringLiterals;
+
+LogListModel::LogRow LogListModel::makeLogRow(const log::Entry& entry) {
+    return LogRow{
+        entry,
+        QDateTime::fromMSecsSinceEpoch(entry.timestampMs).toString(u"HH:mm:ss.zzz"_s),
+    };
+}
 
 LogListModel::LogListModel(QObject* parent) : QAbstractListModel(parent) {
     connect(&log::Logger::instance(), &log::Logger::entryAdded,
@@ -18,18 +29,18 @@ QVariant LogListModel::data(const QModelIndex& index, int role) const {
     if (!index.isValid() || index.row() < 0 || index.row() >= m_visible.size()) {
         return {};
     }
-    const auto& e = m_visible[index.row()];
+    const auto& row = m_visible[index.row()];
     switch (role) {
     case TimestampRole:
-        return QDateTime::fromMSecsSinceEpoch(e.timestampMs).toString(QStringLiteral("HH:mm:ss.zzz"));
+        return row.formattedTimestamp;
     case LevelRole:
-        return log::levelToString(e.level);
+        return log::levelToString(row.entry.level);
     case LevelIndexRole:
-        return static_cast<int>(e.level);
+        return static_cast<int>(row.entry.level);
     case ComponentRole:
-        return e.component;
+        return row.entry.component;
     case MessageRole:
-        return e.message;
+        return row.entry.message;
     default:
         return {};
     }
@@ -59,6 +70,7 @@ void LogListModel::setSearchQuery(const QString& query) {
         return;
     }
     m_searchQuery = query;
+    m_trimmedQuery = query.trimmed();
     emit filterChanged();
     rebuild();
 }
@@ -75,6 +87,9 @@ void LogListModel::setPaused(bool paused) {
 }
 
 void LogListModel::clear() {
+    for (const auto& entry : log::Logger::instance().recentEntries()) {
+        m_lastSeenSeq = std::max(m_lastSeenSeq, entry.seq);
+    }
     log::Logger::instance().clear();
     beginResetModel();
     m_visible.clear();
@@ -86,26 +101,36 @@ bool LogListModel::matches(const log::Entry& entry) const {
     if (static_cast<int>(entry.level) < m_minLevel) {
         return false;
     }
-    const QString q = m_searchQuery.trimmed().toLower();
-    if (!q.isEmpty()) {
-        return entry.message.toLower().contains(q) || entry.component.toLower().contains(q);
+    if (!m_trimmedQuery.isEmpty()) {
+        return entry.message.contains(m_trimmedQuery, Qt::CaseInsensitive)
+            || entry.component.contains(m_trimmedQuery, Qt::CaseInsensitive);
     }
     return true;
 }
 
 void LogListModel::onLogEntryAdded(const log::Entry& entry) {
-    if (m_paused || !matches(entry)) {
+    if (entry.seq > 0 && entry.seq <= m_lastSeenSeq) {
         return;
     }
+    if (m_paused) {
+        return;
+    }
+    m_lastSeenSeq = std::max(m_lastSeenSeq, entry.seq);
+    if (!matches(entry)) {
+        return;
+    }
+
     constexpr int kMaxVisibleLogs = 4000;
+    constexpr int kEvictBatch = 500;
     if (m_visible.size() >= kMaxVisibleLogs) {
-        beginRemoveRows({}, 0, 0);
-        m_visible.removeFirst();
+        const int removeCount = std::min(kEvictBatch, static_cast<int>(m_visible.size()));
+        beginRemoveRows({}, 0, removeCount - 1);
+        m_visible.remove(0, removeCount);
         endRemoveRows();
     }
     const int row = static_cast<int>(m_visible.size());
     beginInsertRows({}, row, row);
-    m_visible.append(entry);
+    m_visible.append(makeLogRow(entry));
     endInsertRows();
     emit countChanged();
 }
@@ -113,9 +138,12 @@ void LogListModel::onLogEntryAdded(const log::Entry& entry) {
 void LogListModel::rebuild() {
     beginResetModel();
     m_visible.clear();
-    for (const auto& entry : log::Logger::instance().recentEntries()) {
+    const auto entries = log::Logger::instance().recentEntries();
+    m_visible.reserve(entries.size());
+    for (const auto& entry : entries) {
+        m_lastSeenSeq = std::max(m_lastSeenSeq, entry.seq);
         if (matches(entry)) {
-            m_visible.append(entry);
+            m_visible.append(makeLogRow(entry));
         }
     }
     endResetModel();

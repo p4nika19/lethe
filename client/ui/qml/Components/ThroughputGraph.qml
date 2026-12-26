@@ -7,21 +7,25 @@ Item {
     property var rxData: []
     property var txData: []
     property real maxRate: 1024
+    property string maxRateText: ""
     property bool active: false
 
-    onRxDataChanged: canvas.requestPaint()
-    onTxDataChanged: canvas.requestPaint()
-    onMaxRateChanged: canvas.requestPaint()
+    onVisibleChanged: {
+        if (visible) canvas.requestPaint()
+    }
+
+    Connections {
+        target: App
+        function onTrafficHistoryChanged() {
+            if (root.visible) canvas.requestPaint()
+        }
+    }
 
     Connections {
         target: LetheTheme
-        function onDarkChanged() { canvas.requestPaint() }
-    }
-
-    function formatScale(bps) {
-        if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + " MiB/s"
-        if (bps >= 1024) return (bps / 1024).toFixed(0) + " KiB/s"
-        return Math.round(bps) + " B/s"
+        function onDarkChanged() {
+            if (root.visible) canvas.requestPaint()
+        }
     }
 
     ColumnLayout {
@@ -30,6 +34,7 @@ Item {
 
         RowLayout {
             Layout.fillWidth: true
+            spacing: 10
 
             Text {
                 text: qsTr("LIVE THROUGHPUT")
@@ -84,64 +89,67 @@ Item {
                 anchors.margins: 1
 
                 onPaint: {
-                    var ctx = getContext("2d")
-                    var w = width
-                    var h = height
+                    const ctx = getContext("2d")
+                    const w = width
+                    const h = height
                     ctx.clearRect(0, 0, w, h)
                     if (w <= 4 || h <= 4) return
 
-                    var padTop = 14
-                    var padBottom = 8
-                    var plotH = h - padTop - padBottom
+                    // Reserve top band for the Y-axis ceiling label so it never collides with the top gridline
+                    const padTop = 22
+                    const padBottom = 8
+                    const plotH = Math.max(8, h - padTop - padBottom)
 
                     // Subtle horizontal grid lines
                     ctx.strokeStyle = LetheTheme.borderSubtle
                     ctx.lineWidth = 1
-                    for (var g = 0; g < 3; ++g) {
-                        var gy = Math.round(padTop + plotH * (g / 2.0)) + 0.5
+                    for (let g = 0; g < 3; ++g) {
+                        const gy = Math.round(padTop + plotH * (g / 2.0)) + 0.5
                         ctx.beginPath()
                         ctx.moveTo(0, gy)
                         ctx.lineTo(w, gy)
                         ctx.stroke()
                     }
 
-                    var rx = root.rxData || []
-                    var tx = root.txData || []
-                    var n = Math.max(rx.length, tx.length)
-                    var ceiling = Math.max(1024, root.maxRate)
+                    const rx = root.rxData || []
+                    const tx = root.txData || []
+                    const n = Math.max(rx.length, tx.length)
+                    const ceiling = Math.max(1024, root.maxRate)
 
                     if (n < 2) {
                         return
                     }
 
-                    var capacity = 90
-                    var stepX = w / (capacity - 1)
-                    var startX = w - (n - 1) * stepX
+                    const capacity = 90
+                    const stepX = w / (capacity - 1)
+                    const startX = w - (n - 1) * stepX
 
                     function yFor(val) {
-                        var ratio = Math.min(1.0, Math.max(0.0, val / ceiling))
+                        const ratio = Math.min(1.0, Math.max(0.0, val / ceiling))
                         return padTop + plotH * (1.0 - ratio)
                     }
 
-                    // RX subtle fill
-                    ctx.beginPath()
-                    ctx.moveTo(startX, padTop + plotH)
-                    for (var i = 0; i < rx.length; ++i) {
-                        ctx.lineTo(startX + i * stepX, yFor(rx[i]))
+                    // RX subtle fill + stroke (guarded on rx.length >= 2)
+                    if (rx.length >= 2) {
+                        ctx.beginPath()
+                        ctx.moveTo(startX, padTop + plotH)
+                        for (let i = 0; i < rx.length; ++i) {
+                            ctx.lineTo(startX + i * stepX, yFor(rx[i]))
+                        }
+                        ctx.lineTo(startX + (rx.length - 1) * stepX, padTop + plotH)
+                        ctx.closePath()
+                        ctx.fillStyle = LetheTheme.rxFill
+                        ctx.fill()
                     }
-                    ctx.lineTo(startX + (rx.length - 1) * stepX, padTop + plotH)
-                    ctx.closePath()
-                    ctx.fillStyle = LetheTheme.rxFill
-                    ctx.fill()
 
                     // TX line
                     if (tx.length >= 2) {
                         ctx.beginPath()
                         ctx.strokeStyle = LetheTheme.txTrace
                         ctx.lineWidth = 1.4
-                        for (var j = 0; j < tx.length; ++j) {
-                            var xj = startX + j * stepX
-                            var yj = yFor(tx[j])
+                        for (let j = 0; j < tx.length; ++j) {
+                            const xj = startX + j * stepX
+                            const yj = yFor(tx[j])
                             if (j === 0) ctx.moveTo(xj, yj)
                             else ctx.lineTo(xj, yj)
                         }
@@ -149,24 +157,27 @@ Item {
                     }
 
                     // RX line
-                    ctx.beginPath()
-                    ctx.strokeStyle = LetheTheme.signalOk
-                    ctx.lineWidth = 1.8
-                    for (var k = 0; k < rx.length; ++k) {
-                        var xk = startX + k * stepX
-                        var yk = yFor(rx[k])
-                        if (k === 0) ctx.moveTo(xk, yk)
-                        else ctx.lineTo(xk, yk)
+                    if (rx.length >= 2) {
+                        ctx.beginPath()
+                        ctx.strokeStyle = LetheTheme.signalOk
+                        ctx.lineWidth = 1.8
+                        for (let k = 0; k < rx.length; ++k) {
+                            const xk = startX + k * stepX
+                            const yk = yFor(rx[k])
+                            if (k === 0) ctx.moveTo(xk, yk)
+                            else ctx.lineTo(xk, yk)
+                        }
+                        ctx.stroke()
                     }
-                    ctx.stroke()
                 }
             }
 
             Text {
                 anchors.left: parent.left
                 anchors.top: parent.top
-                anchors.margins: 6
-                text: root.formatScale(root.maxRate)
+                anchors.leftMargin: 8
+                anchors.topMargin: 4
+                text: root.maxRateText.length > 0 ? root.maxRateText : App.maxHistoryRateText
                 font.family: LetheTheme.fontMono
                 font.pixelSize: 10
                 color: LetheTheme.textMuted

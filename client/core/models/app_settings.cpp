@@ -2,10 +2,13 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileDevice>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QStandardPaths>
+
+#include <algorithm>
 
 namespace lethe::core {
 
@@ -35,11 +38,12 @@ AppSettings AppSettings::fromJson(const QJsonObject& obj) {
     AppSettings s;
     s.theme = obj.value(u"theme"_s).toString(u"dark"_s);
     s.language = obj.value(u"language"_s).toString(u"auto"_s);
-    s.interfaceName = obj.value(u"interfaceName"_s).toString(u"lethe0"_s);
+    const QString rawIf = obj.value(u"interfaceName"_s).toString(u"lethe0"_s).trimmed();
+    s.interfaceName = ipc::isValidTunnelInterfaceName(rawIf) ? rawIf : u"lethe0"_s;
     s.autoReconnect = obj.value(u"autoReconnect"_s).toBool(true);
     s.failoverEnabled = obj.value(u"failoverEnabled"_s).toBool(false);
     s.handshakeWatchdog = obj.value(u"handshakeWatchdog"_s).toBool(true);
-    s.handshakeStaleSec = obj.value(u"handshakeStaleSec"_s).toInt(180);
+    s.handshakeStaleSec = std::clamp(obj.value(u"handshakeStaleSec"_s).toInt(180), 60, 900);
     s.minimizeToTray = obj.value(u"minimizeToTray"_s).toBool(true);
     s.launchAtLogin = obj.value(u"launchAtLogin"_s).toBool(false);
     s.connectOnLaunch = obj.value(u"connectOnLaunch"_s).toBool(false);
@@ -79,7 +83,12 @@ bool AppSettings::save(const QString& path) const {
     if (!f.open(QIODevice::WriteOnly)) {
         return false;
     }
-    f.write(QJsonDocument(toJson()).toJson(QJsonDocument::Indented));
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    const QByteArray payload = QJsonDocument(toJson()).toJson(QJsonDocument::Indented);
+    if (f.write(payload) != payload.size()) {
+        f.cancelWriting();
+        return false;
+    }
     return f.commit();
 }
 

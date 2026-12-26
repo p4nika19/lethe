@@ -49,12 +49,20 @@ private slots:
     void onLogEntryAdded(const lethe::log::Entry& entry);
 
 private:
+    struct LogRow {
+        log::Entry entry;
+        QString formattedTimestamp;
+    };
+
+    static LogRow makeLogRow(const log::Entry& entry);
     bool matches(const log::Entry& entry) const;
     void rebuild();
 
-    QVector<log::Entry> m_visible;
+    QVector<LogRow> m_visible;
     int m_minLevel = 0;
     QString m_searchQuery;
+    QString m_trimmedQuery;
+    quint64 m_lastSeenSeq = 0;
     bool m_paused = false;
 };
 

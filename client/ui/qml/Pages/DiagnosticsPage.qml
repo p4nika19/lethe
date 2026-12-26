@@ -59,7 +59,7 @@ Item {
                 text: App.benchmarkRunning
                     ? qsTr("Pinging %1/%2...").arg(App.benchmarkCompleted).arg(App.benchmarkTotal)
                     : qsTr("Ping All")
-                enabled: !App.benchmarkRunning && App.profileModel.totalCount > 0
+                enabled: !App.benchmarkRunning && App.allProfilesModel.totalCount > 0
                 onClicked: App.benchmarkProfiles()
             }
         }
@@ -73,6 +73,7 @@ Item {
             LethePanel {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                Layout.minimumWidth: 0
                 Layout.preferredWidth: 50
 
                 ColumnLayout {
@@ -90,16 +91,20 @@ Item {
                     }
 
                     ListView {
+                        id: doctorList
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
                         spacing: 6
                         model: App.doctorChecks
+                        ScrollBar.vertical: ScrollBar {
+                            policy: doctorList.contentHeight > doctorList.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+                        }
 
                         delegate: Rectangle {
                             required property var modelData
-                            width: ListView.view.width
-                            implicitHeight: chkCol.implicitHeight + 16
+                            width: ListView.view.width - (doctorList.contentHeight > doctorList.height ? 10 : 0)
+                            implicitHeight: chkCol.implicitHeight + 20
                             radius: LetheTheme.radiusSm
                             color: LetheTheme.bgInput
                             border.width: 1
@@ -111,30 +116,35 @@ Item {
                                 spacing: 10
 
                                 Rectangle {
-                                    width: 8
-                                    height: 8
+                                    Layout.preferredWidth: 8
+                                    Layout.preferredHeight: 8
                                     radius: 4
-                                    color: modelData.ok ? LetheTheme.signalOk : LetheTheme.signalWarn
+                                    color: modelData.severity === "err"
+                                        ? LetheTheme.signalErr
+                                        : (modelData.ok ? LetheTheme.signalOk : LetheTheme.signalWarn)
                                 }
 
-                                Column {
+                                ColumnLayout {
                                     id: chkCol
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
                                     spacing: 2
                                     Text {
+                                        Layout.fillWidth: true
                                         text: modelData.name
                                         font.family: LetheTheme.fontSans
                                         font.pixelSize: 13
                                         font.weight: Font.Medium
                                         color: LetheTheme.textPrimary
+                                        elide: Text.ElideRight
                                     }
                                     Text {
+                                        Layout.fillWidth: true
                                         text: modelData.detail
                                         font.family: LetheTheme.fontMono
                                         font.pixelSize: 11
                                         color: LetheTheme.textSecondary
                                         wrapMode: Text.WordWrap
-                                        width: parent.width
                                     }
                                 }
                             }
@@ -163,6 +173,7 @@ Item {
                                     font.family: LetheTheme.fontMono
                                     font.pixelSize: 10
                                     color: LetheTheme.textMuted
+                                    elide: Text.ElideRight
                                 }
                                 Text {
                                     Layout.fillWidth: true
@@ -189,6 +200,7 @@ Item {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                Layout.minimumWidth: 0
                 Layout.preferredWidth: 50
                 spacing: 14
 
@@ -199,48 +211,60 @@ Item {
                     RowLayout {
                         anchors.fill: parent
                         anchors.margins: 14
-                        spacing: 16
+                        spacing: 14
 
-                        Column {
+                        ColumnLayout {
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredWidth: 1
                             spacing: 4
                             Text {
+                                Layout.fillWidth: true
                                 text: qsTr("EXTERNAL IPv4")
                                 font.family: LetheTheme.fontMono
                                 font.pixelSize: 10
                                 font.letterSpacing: 0.8
                                 color: LetheTheme.textMuted
+                                elide: Text.ElideRight
                             }
                             Text {
+                                Layout.fillWidth: true
                                 text: App.publicIp
                                 font.family: LetheTheme.fontMono
                                 font.pixelSize: 16
                                 font.weight: Font.Medium
                                 color: LetheTheme.textPrimary
+                                elide: Text.ElideRight
                             }
                         }
 
                         Rectangle {
-                            width: 1
+                            Layout.preferredWidth: 1
                             Layout.fillHeight: true
                             color: LetheTheme.borderSubtle
                         }
 
-                        Column {
+                        ColumnLayout {
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredWidth: 1
                             spacing: 4
                             Text {
+                                Layout.fillWidth: true
                                 text: qsTr("DNS RESOLVER PROBE")
                                 font.family: LetheTheme.fontMono
                                 font.pixelSize: 10
                                 font.letterSpacing: 0.8
                                 color: LetheTheme.textMuted
+                                elide: Text.ElideRight
                             }
                             Text {
+                                Layout.fillWidth: true
                                 text: App.dnsProbeText
                                 font.family: LetheTheme.fontMono
                                 font.pixelSize: 13
                                 color: LetheTheme.textPrimary
+                                elide: Text.ElideRight
                             }
                         }
                     }
@@ -258,28 +282,49 @@ Item {
                         RowLayout {
                             Layout.fillWidth: true
                             Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
                                 text: qsTr("ENDPOINT LATENCY BENCHMARK")
                                 font.family: LetheTheme.fontMono
                                 font.pixelSize: 10
                                 font.weight: Font.DemiBold
                                 font.letterSpacing: 1.0
                                 color: LetheTheme.textMuted
+                                elide: Text.ElideRight
                             }
-                            Item { Layout.fillWidth: true }
                             LetheButton {
                                 compact: true
-                                variant: "ghost"
+                                variant: App.allProfilesModel.sortByPing ? "primary" : "ghost"
                                 text: qsTr("Sort Fastest")
-                                onClicked: App.profileModel.sortByLatency()
+                                enabled: App.allProfilesModel.totalCount > 0
+                                onClicked: App.sortOrPingFastest()
+                            }
+                        }
+
+                        Item {
+                            visible: App.allProfilesModel.totalCount === 0
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Text {
+                                anchors.centerIn: parent
+                                text: qsTr("Import or create a tunnel profile to benchmark latency")
+                                font.family: LetheTheme.fontSans
+                                font.pixelSize: 12
+                                color: LetheTheme.textMuted
                             }
                         }
 
                         ListView {
+                            id: benchList
+                            visible: App.allProfilesModel.totalCount > 0
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true
                             spacing: 4
-                            model: App.profileModel
+                            model: App.allProfilesModel
+                            ScrollBar.vertical: ScrollBar {
+                                policy: benchList.contentHeight > benchList.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+                            }
 
                             delegate: Rectangle {
                                 required property string profileId
@@ -288,8 +333,8 @@ Item {
                                 required property string versionTag
                                 required property int pingMs
 
-                                width: ListView.view.width
-                                height: 42
+                                width: ListView.view.width - (benchList.contentHeight > benchList.height ? 10 : 0)
+                                height: 44
                                 radius: LetheTheme.radiusSm
                                 color: LetheTheme.bgInput
                                 border.width: 1
@@ -301,28 +346,32 @@ Item {
                                     anchors.rightMargin: 8
                                     spacing: 10
 
-                                    Column {
+                                    ColumnLayout {
                                         Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 1
                                         Text {
+                                            Layout.fillWidth: true
                                             text: name
                                             font.family: LetheTheme.fontSans
                                             font.pixelSize: 12
                                             font.weight: Font.Medium
                                             color: LetheTheme.textPrimary
                                             elide: Text.ElideRight
-                                            width: parent.width
                                         }
                                         Text {
+                                            Layout.fillWidth: true
                                             text: endpoint
                                             font.family: LetheTheme.fontMono
                                             font.pixelSize: 10
                                             color: LetheTheme.textMuted
+                                            elide: Text.ElideRight
                                         }
                                     }
 
                                     LetheBadge {
                                         text: pingMs >= 0
-                                            ? (pingMs + " ms")
+                                            ? qsTr("%1 ms").arg(pingMs)
                                             : (pingMs === -3 ? "..." : (pingMs === -2 ? qsTr("Timeout") : "—"))
                                         tone: pingMs === -2
                                             ? "err"
@@ -331,7 +380,7 @@ Item {
 
                                     LetheButton {
                                         compact: true
-                                        implicitHeight: 24
+                                        Layout.preferredHeight: 24
                                         variant: "secondary"
                                         text: pingMs === -3 ? "..." : qsTr("Ping")
                                         enabled: pingMs !== -3

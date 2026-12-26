@@ -5,6 +5,8 @@ QtObject {
     id: theme
 
     property bool dark: true
+    property string fontSans: "sans-serif"
+    readonly property string fontMono: "monospace"
 
     // Neutral instrument palette — zero neon gradients, zero blue-cast slop
     readonly property color bgCanvas:      dark ? "#111214" : "#F5F5F2"
@@ -16,38 +18,42 @@ QtObject {
     readonly property color bgSelected:    dark ? "#25272E" : "#E5E5DF"
     readonly property color bgScrim:       dark ? "#B80A0B0D" : "#8018191B"
 
-    readonly property color borderSubtle:  dark ? "#25272D" : "#E3E3DE"
-    readonly property color borderStrong:  dark ? "#353841" : "#CDCDC6"
-    readonly property color borderFocus:   dark ? "#7C8292" : "#555861"
+    readonly property color borderSubtle:  dark ? "#25272D" : "#E0E0DA"
+    readonly property color borderStrong:  dark ? "#383B45" : "#C6C6BE"
+    readonly property color borderFocus:   dark ? "#8B92A3" : "#4E525C"
 
-    readonly property color textPrimary:   dark ? "#EDEDEF" : "#17181B"
-    readonly property color textSecondary: dark ? "#989BA4" : "#555861"
-    readonly property color textMuted:     dark ? "#646770" : "#868992"
+    // WCAG 2.1 AA-calibrated text hierarchy
+    readonly property color textPrimary:   dark ? "#EFEFF2" : "#17181B"
+    readonly property color textSecondary: dark ? "#A4A8B3" : "#4D5059"
+    readonly property color textMuted:     dark ? "#858996" : "#60646F"
 
     // Primary tactile button (monochrome chalk / ink)
     readonly property color actionPrimaryBg:      dark ? "#E8E9EC" : "#18191C"
     readonly property color actionPrimaryHover:   dark ? "#FFFFFF" : "#2D2F36"
     readonly property color actionPrimaryText:    dark ? "#111214" : "#F7F7F5"
 
-    // Semantic signals ONLY
-    readonly property color signalOk:       dark ? "#2E9E6E" : "#1E7C54"
-    readonly property color signalOkBg:     dark ? "#152B22" : "#E4F3EC"
-    readonly property color signalOkBorder: dark ? "#245440" : "#AEDAC6"
+    // Semantic signals ONLY (WCAG AA contrast on both dark & light surfaces)
+    readonly property color signalOk:          dark ? "#38B27D" : "#1B744E"
+    readonly property color signalOkHover:     dark ? "#43C28B" : "#166242"
+    readonly property color signalOkText:      dark ? "#0B1912" : "#FFFFFF"
+    readonly property color signalOkBg:        dark ? "#142A21" : "#E3F2EB"
+    readonly property color signalOkBorder:    dark ? "#285C45" : "#A2D4BC"
 
-    readonly property color signalWarn:       dark ? "#C98A2E" : "#A66A12"
-    readonly property color signalWarnBg:     dark ? "#2A2215" : "#F8EFE0"
-    readonly property color signalWarnBorder: dark ? "#574322" : "#E4CAA0"
+    readonly property color signalWarn:        dark ? "#D99B3B" : "#8E580A"
+    readonly property color signalWarnBg:      dark ? "#2A2215" : "#F8EFE0"
+    readonly property color signalWarnBorder:  dark ? "#5F4924" : "#DEC191"
 
-    readonly property color signalErr:       dark ? "#CC4B4B" : "#B63636"
-    readonly property color signalErrBg:     dark ? "#2B1718" : "#FAE8E8"
-    readonly property color signalErrBorder: dark ? "#5A2829" : "#E5B4B4"
+    readonly property color signalErr:         dark ? "#E36060" : "#B63636"
+    readonly property color signalErrHoverBg:  dark ? "#B83B3B" : "#9B2929"
+    readonly property color signalErrHoverText: "#FFFFFF"
+    readonly property color signalErrBg:       dark ? "#2B1718" : "#FAE8E8"
+    readonly property color signalErrBorder:   dark ? "#642D2E" : "#E3ACAC"
 
-    readonly property color txTrace:         dark ? "#7E8594" : "#6D7380"
-    readonly property color rxFill:          dark ? "#1E2E9E6E" : "#1C1E7C54"
+    readonly property color toggleKnobOn:      "#FFFFFF"
+    readonly property color qrPaperBg:         "#FFFFFF"
 
-    // Typography (single Fontconfig generic names so Qt 6 always resolves true monospace & sans)
-    readonly property string fontSans: "sans-serif"
-    readonly property string fontMono: "monospace"
+    readonly property color txTrace:           dark ? "#858D9D" : "#666C79"
+    readonly property color rxFill:            dark ? "#2038B27D" : "#1C1B744E"
 
     // Radii & spacing
     readonly property int radiusSm: 4

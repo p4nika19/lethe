@@ -6,8 +6,12 @@
 #include "common/ipc/ipc_protocol.h"
 
 #include <QObject>
+#include <QSet>
+#include <QStringList>
 #include <QTimer>
 #include <QVector>
+
+#include <functional>
 
 namespace lethe::core {
 
@@ -42,6 +46,7 @@ public:
 
 signals:
     void telemetryChanged(const lethe::ipc::TelemetrySnapshot& snapshot);
+    void connectionStateChanged(const lethe::ipc::TelemetrySnapshot& snapshot);
     void trafficHistoryUpdated();
     void errorOccurred(const QString& message);
 
@@ -52,7 +57,15 @@ private slots:
     void onReconnectTimer();
 
 private:
+    void startConnect(const QString& profileId, bool fromReconnect);
     void dispatchActivate(const TunnelProfile& profile, const QStringList& resolvedDomainIps);
+    void resolveSplitDomainsAsync(
+        const QStringList& domains,
+        int timeoutMs,
+        std::function<void(QStringList)> callback);
+    void applySnapshot(const ipc::TelemetrySnapshot& snap);
+    void emitErrorOnce(const QString& message);
+    void triggerWatchdogReconnect();
     void scheduleReconnectOrFailover();
     QString pickFailoverProfileId(const QString& failedId) const;
 
@@ -71,7 +84,14 @@ private:
 
     QString m_targetProfileId;
     bool m_userRequestedDisconnect = false;
+    bool m_clientReconnecting = false;
     int m_reconnectAttempts = 0;
+    qint64 m_handshakingSinceMs = 0;
+    quint64 m_connectGen = 0;
+    quint64 m_splitSyncGen = 0;
+    QSet<QString> m_failedFailoverIds;
+    QString m_lastEmittedError;
+    qint64 m_lastEmittedErrorMs = 0;
 
     QTimer m_watchdogTimer;
     QTimer m_reconnectTimer;

@@ -30,5 +30,6 @@ uint32_t randomUniform(uint32_t upperBound);
 uint32_t randomRange(uint32_t minVal, uint32_t maxVal);
 
 void secureWipe(QByteArray& data);
+void secureWipe(QString& str);
 
 } // namespace lethe::crypto

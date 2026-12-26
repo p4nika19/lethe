@@ -14,11 +14,6 @@
             <translation>Истекло время ожидания привилегированной службы lethed</translation>
         </message>
         <message>
-            <location filename="../ui/controllers/app_controller.cpp" line="185" />
-            <source>Endpoint latency benchmark complete</source>
-            <translation>Замер задержки серверов завершён</translation>
-        </message>
-        <message>
             <location filename="../ui/controllers/app_controller.cpp" line="191" />
             <source>Unavailable</source>
             <translation>Недоступно</translation>
@@ -301,6 +296,122 @@
             <source>Ping complete: %1/%2 reachable</source>
             <translation>Пинг завершён: доступно %1 из %2</translation>
         </message>
+        <message>
+            <source>%1 B</source>
+            <translation>%1 Б</translation>
+        </message>
+        <message>
+            <source>%1 B/s</source>
+            <translation>%1 Б/с</translation>
+        </message>
+        <message>
+            <source>%1 Gbps</source>
+            <translation>%1 Гбит/с</translation>
+        </message>
+        <message>
+            <source>%1 GiB</source>
+            <translation>%1 ГиБ</translation>
+        </message>
+        <message>
+            <source>%1 GiB/s</source>
+            <translation>%1 ГиБ/с</translation>
+        </message>
+        <message>
+            <source>%1 Kbps</source>
+            <translation>%1 Кбит/с</translation>
+        </message>
+        <message>
+            <source>%1 KiB</source>
+            <translation>%1 КиБ</translation>
+        </message>
+        <message>
+            <source>%1 KiB/s</source>
+            <translation>%1 КиБ/с</translation>
+        </message>
+        <message>
+            <source>%1 Mbps</source>
+            <translation>%1 Мбит/с</translation>
+        </message>
+        <message>
+            <source>%1 MiB</source>
+            <translation>%1 МиБ</translation>
+        </message>
+        <message>
+            <source>%1 MiB/s</source>
+            <translation>%1 МиБ/с</translation>
+        </message>
+        <message>
+            <source>%1 bps</source>
+            <translation>%1 бит/с</translation>
+        </message>
+        <message>
+            <source>0 B/s</source>
+            <translation>0 Б/с</translation>
+        </message>
+        <message>
+            <source>0 bps</source>
+            <translation>0 бит/с</translation>
+        </message>
+        <message>
+            <source>Backed up unreadable vault to vault.lthv.bak and created a fresh vault</source>
+            <translation>Нечитаемое хранилище сохранено в vault.lthv.bak, создано новое</translation>
+        </message>
+        <message>
+            <source>Copied</source>
+            <translation>Скопировано</translation>
+        </message>
+        <message>
+            <source>Copied secret (auto-clears in 45s)</source>
+            <translation>Секрет скопирован (буфер очистится через 45 с)</translation>
+        </message>
+        <message>
+            <source>Failed to remove autostart entry</source>
+            <translation>Не удалось удалить запись автозапуска</translation>
+        </message>
+        <message>
+            <source>Failed to write autostart entry</source>
+            <translation>Не удалось создать запись автозапуска</translation>
+        </message>
+        <message>
+            <source>Failed to save settings</source>
+            <translation>Не удалось сохранить настройки</translation>
+        </message>
+        <message>
+            <source>Invalid TUN interface name (use 1–15 letters, digits, '_' or '-')</source>
+            <translation>Некорректное имя интерфейса TUN (1–15 букв, цифр, «_» или «-»)</translation>
+        </message>
+        <message>
+            <source>LAN ranges are already kept direct via the LAN bypass toggle in Include Only mode</source>
+            <translation>В режиме «Только список» локальные сети уже идут напрямую через переключатель LAN</translation>
+        </message>
+        <message>
+            <source>Profile not found</source>
+            <translation>Профиль не найден</translation>
+        </message>
+        <message>
+            <source>Saved '%1' — reconnect tunnel to apply changes</source>
+            <translation>Сохранено: «%1» — переподключите туннель для применения</translation>
+        </message>
+        <message>
+            <source>Trailers</source>
+            <translation>Трейлеры</translation>
+        </message>
+        <message>
+            <source>Unnamed Tunnel</source>
+            <translation>Туннель без названия</translation>
+        </message>
+        <message>
+            <source>Vault locked</source>
+            <translation>Хранилище заблокировано</translation>
+        </message>
+        <message>
+            <source>idle</source>
+            <translation>простой</translation>
+        </message>
+        <message>
+            <source>simulation</source>
+            <translation>симулятор</translation>
+        </message>
     </context>
     <context>
         <name>DiagnosticsPage</name>
@@ -388,6 +499,14 @@
             <location filename="../ui/qml/Pages/DiagnosticsPage.qml" line="330" />
             <source>Ping</source>
             <translation>Пинг</translation>
+        </message>
+        <message>
+            <source>Import or create a tunnel profile to benchmark latency</source>
+            <translation>Импортируйте или создайте профиль туннеля для замера задержки</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 мс</translation>
         </message>
     </context>
     <context>
@@ -528,7 +647,7 @@
         <message>
             <location filename="../ui/qml/Components/ExportQrModal.qml" line="117" />
             <source>AMNEZIA COMPATIBLE LINK</source>
-            <translation>ССЫЛКА СОВМЕСТИМАЯ С AMNEZIA</translation>
+            <translation>ССЫЛКА, СОВМЕСТИМАЯ С AMNEZIA</translation>
         </message>
         <message>
             <location filename="../ui/qml/Components/ExportQrModal.qml" line="117" />
@@ -564,6 +683,18 @@
             <location filename="../ui/qml/Components/ExportQrModal.qml" line="173" />
             <source>Copied .conf</source>
             <translation>Конфигурация .conf скопирована</translation>
+        </message>
+        <message>
+            <source>Close (Esc)</source>
+            <translation>Закрыть (Esc)</translation>
+        </message>
+        <message>
+            <source>Payload too large for QR code</source>
+            <translation>Данные слишком велики для QR-кода</translation>
+        </message>
+        <message>
+            <source>Part %1/%2</source>
+            <translation>Часть %1/%2</translation>
         </message>
     </context>
     <context>
@@ -643,6 +774,14 @@
             <source>Import</source>
             <translation>Импорт</translation>
         </message>
+        <message>
+            <source>Close (Esc)</source>
+            <translation>Закрыть (Esc)</translation>
+        </message>
+        <message>
+            <source>Default</source>
+            <translation>Основная</translation>
+        </message>
     </context>
     <context>
         <name>KeyWorkbenchModal</name>
@@ -707,6 +846,14 @@
             <location filename="../ui/qml/Components/KeyWorkbenchModal.qml" line="202" />
             <source>Done</source>
             <translation>Готово</translation>
+        </message>
+        <message>
+            <source>Close (Esc)</source>
+            <translation>Закрыть (Esc)</translation>
+        </message>
+        <message>
+            <source>FP %1</source>
+            <translation>Отпечаток %1</translation>
         </message>
     </context>
     <context>
@@ -776,6 +923,26 @@
             <source>%1 entries</source>
             <translation>Записей: %1</translation>
         </message>
+        <message>
+            <source>Info+</source>
+            <translation>Инфо+</translation>
+        </message>
+        <message>
+            <source>Warn+</source>
+            <translation>Предупр.+</translation>
+        </message>
+        <message>
+            <source>No log entries match '%1'</source>
+            <translation>Нет записей по фильтру «%1»</translation>
+        </message>
+        <message>
+            <source>No log entries recorded yet</source>
+            <translation>Записей в журнале пока нет</translation>
+        </message>
+        <message>
+            <source>Log entry copied</source>
+            <translation>Запись журнала скопирована</translation>
+        </message>
     </context>
     <context>
         <name>ObfuscationLabPage</name>
@@ -787,7 +954,7 @@
         <message>
             <location filename="../ui/qml/Pages/ObfuscationLabPage.qml" line="90" />
             <source>Randomize</source>
-            <translation>Случайно</translation>
+            <translation>Подобрать</translation>
         </message>
         <message>
             <location filename="../ui/qml/Pages/ObfuscationLabPage.qml" line="103" />
@@ -890,16 +1057,6 @@
             <translation>ПОЛЬЗОВАТЕЛЬСКИЕ СИГНАТУРЫ CPS (AWG 1.5 · I1–I5)</translation>
         </message>
         <message>
-            <location filename="../ui/qml/Pages/ObfuscationLabPage.qml" line="363" />
-            <source>I1 VALID · %1 B · %2 TAGS</source>
-            <translation>I1 ОК · %1 Б · %2 ТЕГОВ</translation>
-        </message>
-        <message>
-            <location filename="../ui/qml/Pages/ObfuscationLabPage.qml" line="364" />
-            <source>I1 ERROR</source>
-            <translation>ОШИБКА I1</translation>
-        </message>
-        <message>
             <location filename="../ui/qml/Pages/ObfuscationLabPage.qml" line="418" />
             <source>AMNEZIAWG 3.1 HEADER PROTECTION &amp; TIMING JITTER</source>
             <translation>ЗАЩИТА ЗАГОЛОВКОВ И ТАЙМИНГ-ДЖИТТЕР AMNEZIAWG 3.1</translation>
@@ -918,6 +1075,70 @@
             <location filename="../ui/qml/Pages/ObfuscationLabPage.qml" line="447" />
             <source>Leave empty to disable v3.1 header protection</source>
             <translation>Оставьте пустым для отключения защиты заголовков v3.1</translation>
+        </message>
+        <message>
+            <source>UNSAVED</source>
+            <translation>НЕ СОХРАНЕНО</translation>
+        </message>
+        <message>
+            <source>No tunnel selected</source>
+            <translation>Туннель не выбран</translation>
+        </message>
+        <message>
+            <source>Select an existing tunnel or generate an AWG 3.1 Lab sample to tune obfuscation parameters.</source>
+            <translation>Выберите существующий туннель или создайте тестовый профиль AWG 3.1 для настройки обфускации.</translation>
+        </message>
+        <message>
+            <source>Load AWG 3.1 Sample</source>
+            <translation>Тестовый AWG 3.1</translation>
+        </message>
+        <message>
+            <source>ERROR · %1</source>
+            <translation>ОШИБКА · %1</translation>
+        </message>
+        <message>
+            <source>WARN · %1</source>
+            <translation>ПРЕДУПР. · %1</translation>
+        </message>
+        <message>
+            <source>e.g. 100000-200000</source>
+            <translation>напр. 100000-200000</translation>
+        </message>
+        <message numerus="yes">
+            <source>CPS VALID · %1 B · %n tags</source>
+            <translation>
+                <numerusform>CPS ОК · %1 Б · %n тег</numerusform>
+                <numerusform>CPS ОК · %1 Б · %n тега</numerusform>
+                <numerusform>CPS ОК · %1 Б · %n тегов</numerusform>
+            </translation>
+        </message>
+        <message>
+            <source>CPS VALID · %1 B · 1 tag</source>
+            <translation>CPS ОК · %1 Б · 1 тег</translation>
+        </message>
+        <message>
+            <source>CPS ERROR</source>
+            <translation>ОШИБКА CPS</translation>
+        </message>
+        <message>
+            <source>RekeyAfterTime (s)</source>
+            <translation>RekeyAfterTime (с)</translation>
+        </message>
+        <message>
+            <source>RekeyTimeout (s)</source>
+            <translation>RekeyTimeout (с)</translation>
+        </message>
+        <message>
+            <source>RejectAfterTime (s)</source>
+            <translation>RejectAfterTime (с)</translation>
+        </message>
+        <message>
+            <source>KeepaliveTimeout (s)</source>
+            <translation>KeepaliveTimeout (с)</translation>
+        </message>
+        <message>
+            <source>min-max</source>
+            <translation>мин-макс</translation>
         </message>
     </context>
     <context>
@@ -1094,34 +1315,58 @@
             <translation>Весь трафик идёт через туннель</translation>
         </message>
         <message>
-            <location filename="../ui/qml/Pages/OverviewPage.qml" line="517" />
-            <source>Include-only (%1 rules)</source>
-            <translation>Только список (%1 правил)</translation>
-        </message>
-        <message>
-            <location filename="../ui/qml/Pages/OverviewPage.qml" line="518" />
-            <source>Exclude-listed (%1 rules)</source>
-            <translation>Кроме списка (%1 правил)</translation>
-        </message>
-        <message>
             <location filename="../ui/qml/Pages/OverviewPage.qml" line="527" />
             <source>Configure</source>
             <translation>Настроить</translation>
         </message>
         <message>
-            <location filename="../ui/qml/Pages/OverviewPage.qml" line="276" />
-            <source>Ping %1/%2</source>
-            <translation>Пинг %1/%2</translation>
-        </message>
-        <message>
-            <location filename="../ui/qml/Pages/OverviewPage.qml" line="277" />
-            <source>Ping All</source>
-            <translation>Пинг всех</translation>
-        </message>
-        <message>
             <location filename="../ui/qml/Pages/OverviewPage.qml" line="403" />
             <source>Timeout</source>
             <translation>Таймаут</translation>
+        </message>
+        <message>
+            <source>Open Logs</source>
+            <translation>Открыть журнал</translation>
+        </message>
+        <message>
+            <source>%1/%2</source>
+            <translation>%1/%2</translation>
+        </message>
+        <message>
+            <source>Ping</source>
+            <translation>Пинг</translation>
+        </message>
+        <message>
+            <source>Ping all tunnel endpoints</source>
+            <translation>Проверить пинг всех серверов</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 мс</translation>
+        </message>
+        <message numerus="yes">
+            <source>Include-only (%n rules)</source>
+            <translation>
+                <numerusform>Только список (%n правило)</numerusform>
+                <numerusform>Только список (%n правила)</numerusform>
+                <numerusform>Только список (%n правил)</numerusform>
+            </translation>
+        </message>
+        <message>
+            <source>Include-only (1 rule)</source>
+            <translation>Только список (1 правило)</translation>
+        </message>
+        <message numerus="yes">
+            <source>Exclude-listed (%n rules)</source>
+            <translation>
+                <numerusform>Кроме списка (%n правило)</numerusform>
+                <numerusform>Кроме списка (%n правила)</numerusform>
+                <numerusform>Кроме списка (%n правил)</numerusform>
+            </translation>
+        </message>
+        <message>
+            <source>Exclude-listed (1 rule)</source>
+            <translation>Кроме списка (1 правило)</translation>
         </message>
     </context>
     <context>
@@ -1145,6 +1390,26 @@
             <location filename="../ui/qml/Components/PacketAnatomyBar.qml" line="110" />
             <source>AWG 3.1 ContentPaddingAddition adds up to +%1 B randomized payload padding per packet.</source>
             <translation>Параметр AWG 3.1 ContentPaddingAddition добавляет до +%1 Б случайного паддинга к каждому пакету.</translation>
+        </message>
+        <message>
+            <source>%1 B</source>
+            <translation>%1 Б</translation>
+        </message>
+        <message>
+            <source>INIT (148 + S1)</source>
+            <translation>INIT (148 + S1)</translation>
+        </message>
+        <message>
+            <source>RESP (92 + S2)</source>
+            <translation>RESP (92 + S2)</translation>
+        </message>
+        <message>
+            <source>COOKIE (64 + S3)</source>
+            <translation>COOKIE (64 + S3)</translation>
+        </message>
+        <message>
+            <source>DATA HDR (32 + S4)</source>
+            <translation>DATA HDR (32 + S4)</translation>
         </message>
     </context>
     <context>
@@ -1218,11 +1483,6 @@
             <translation>Выбор активного процесса для исключения</translation>
         </message>
         <message>
-            <location filename="../ui/qml/Components/ProcessPickerModal.qml" line="79" />
-            <source>Saves the canonical executable path permanently — traffic from this app will bypass the VPN via cgroup v2.</source>
-            <translation>Сохраняет путь к исполняемому файлу навсегда — трафик приложения пойдёт в обход VPN через cgroup v2.</translation>
-        </message>
-        <message>
             <location filename="../ui/qml/Components/ProcessPickerModal.qml" line="103" />
             <source>Search by process name or executable path...</source>
             <translation>Поиск по имени процесса или пути к файлу...</translation>
@@ -1287,6 +1547,18 @@
             <source>Done</source>
             <translation>Готово</translation>
         </message>
+        <message>
+            <source>Close (Esc)</source>
+            <translation>Закрыть (Esc)</translation>
+        </message>
+        <message>
+            <source>No running processes match '%1'</source>
+            <translation>Нет процессов по запросу «%1»</translation>
+        </message>
+        <message>
+            <source>No active user processes detected</source>
+            <translation>Активные процессы пользователя не найдены</translation>
+        </message>
     </context>
     <context>
         <name>SettingsPage</name>
@@ -1302,19 +1574,9 @@
             <translation>Зашифрованное хранилище Lethe (*.lthv)</translation>
         </message>
         <message>
-            <location filename="../ui/qml/Pages/SettingsPage.qml" line="18" />
-            <source>Enter a backup passphrase (min 6 chars) first</source>
-            <translation>Сначала введите пароль для резервной копии (от 6 символов)</translation>
-        </message>
-        <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="27" />
             <source>Restore Encrypted Vault Backup</source>
             <translation>Восстановить хранилище из копии</translation>
-        </message>
-        <message>
-            <location filename="../ui/qml/Pages/SettingsPage.qml" line="31" />
-            <source>Enter the backup passphrase before restoring</source>
-            <translation>Введите пароль резервной копии перед восстановлением</translation>
         </message>
         <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="51" />
@@ -1354,7 +1616,7 @@
         <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="106" />
             <source>Graphite dark or warm stone paper light palette</source>
-            <translation>Тёмный графит или светлая бумажная палитра</translation>
+            <translation>Тёмный графит или светлая тёплая палитра</translation>
         </message>
         <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="109" />
@@ -1429,7 +1691,7 @@
         <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="215" />
             <source>Reconnect automatically if no handshake occurs for %1s</source>
-            <translation>Автоматический переконнект, если нет рукопожатия более %1 с</translation>
+            <translation>Автоматическое переподключение, если нет рукопожатия более %1 с</translation>
         </message>
         <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="237" />
@@ -1464,7 +1726,7 @@
         <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="276" />
             <source>Automatically establish the last active profile at startup</source>
-            <translation>Автоматически поднимать последний активный туннель при старте</translation>
+            <translation>Автоматически подключать последний активный туннель при старте</translation>
         </message>
         <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="300" />
@@ -1497,11 +1759,6 @@
             <translation>Снять</translation>
         </message>
         <message>
-            <location filename="../ui/qml/Pages/SettingsPage.qml" line="349" />
-            <source>Passphrase for portable encrypted backup (.lthv)</source>
-            <translation>Пароль для переносной резервной копии (.lthv)</translation>
-        </message>
-        <message>
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="354" />
             <source>Export Backup</source>
             <translation>Экспорт копии</translation>
@@ -1510,6 +1767,26 @@
             <location filename="../ui/qml/Pages/SettingsPage.qml" line="360" />
             <source>Restore</source>
             <translation>Восстановить</translation>
+        </message>
+        <message>
+            <source>Keep running in tray when main window is closed (system tray not detected)</source>
+            <translation>Продолжать работу в трее после закрытия окна (системный трей не обнаружен)</translation>
+        </message>
+        <message>
+            <source>Protected with Argon2id key derivation and XChaCha20-Poly1305 AEAD. Derived key is held in mlock memory until locked.</source>
+            <translation>Защищено с помощью Argon2id и XChaCha20-Poly1305 AEAD. Выведенный ключ хранится в защищённой памяти (mlock) до блокировки.</translation>
+        </message>
+        <message>
+            <source>Currently uses a machine-bound local key (convenient auto-unlock on this host). Set a master passphrase for full local-at-rest protection.</source>
+            <translation>Сейчас используется локальный ключ с привязкой к устройству (авторазблокировка на этом ПК). Задайте мастер-пароль для полноценного шифрования на диске.</translation>
+        </message>
+        <message>
+            <source>Lock</source>
+            <translation>Заблокировать</translation>
+        </message>
+        <message>
+            <source>Passphrase for portable encrypted backup (.lthv, min 6 chars)</source>
+            <translation>Пароль для переносной резервной копии (.lthv, от 6 символов)</translation>
         </message>
     </context>
     <context>
@@ -1532,7 +1809,7 @@
         <message>
             <location filename="../ui/qml/Components/Sidebar.qml" line="20" />
             <source>Split &amp; Guard</source>
-            <translation>Маршруты</translation>
+            <translation>Сеть и защита</translation>
         </message>
         <message>
             <location filename="../ui/qml/Components/Sidebar.qml" line="21" />
@@ -1569,6 +1846,22 @@
             <source>Start</source>
             <translation>Старт</translation>
         </message>
+        <message>
+            <source>Switch to Light theme</source>
+            <translation>Переключить на светлую тему</translation>
+        </message>
+        <message>
+            <source>Switch to Dark theme</source>
+            <translation>Переключить на тёмную тему</translation>
+        </message>
+        <message>
+            <source>Cryptographic Key Workbench</source>
+            <translation>Генератор криптографических ключей</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>Отмена</translation>
+        </message>
     </context>
     <context>
         <name>SplitTunnelPage</name>
@@ -1590,7 +1883,7 @@
         <message>
             <location filename="../ui/qml/Pages/SplitTunnelPage.qml" line="52" />
             <source>FIREWALL STANDBY</source>
-            <translation>ФАЕРВОЛ ОЖИДАЕТ</translation>
+            <translation>ЗАЩИТА В ОЖИДАНИИ</translation>
         </message>
         <message>
             <location filename="../ui/qml/Pages/SplitTunnelPage.qml" line="81" />
@@ -1693,7 +1986,7 @@
         <message>
             <location filename="../ui/qml/Pages/SplitTunnelPage.qml" line="322" />
             <source>DOMAINS (RESOLVED BEFORE ACTIVATION)</source>
-            <translation>ДОМЕНЫ (РЕЗОЛВЯТСЯ ПЕРЕД ПОДКЛЮЧЕНИЕМ)</translation>
+            <translation>ДОМЕНЫ (РАЗРЕШАЮТСЯ ПЕРЕД ПОДКЛЮЧЕНИЕМ)</translation>
         </message>
         <message>
             <location filename="../ui/qml/Pages/SplitTunnelPage.qml" line="338" />
@@ -1766,11 +2059,6 @@
             <translation>Защита от утечек DNS</translation>
         </message>
         <message>
-            <location filename="../ui/qml/Pages/SplitTunnelPage.qml" line="512" />
-            <source>Reject port 53 TCP/UDP outside tunnel interface</source>
-            <translation>Блокировать запросы к порту 53 TCP/UDP вне туннельного интерфейса</translation>
-        </message>
-        <message>
             <location filename="../ui/qml/Pages/SplitTunnelPage.qml" line="556" />
             <source>GENERATED NFTABLES RULESET</source>
             <translation>СГЕНЕРИРОВАННЫЕ ПРАВИЛА NFTABLES</translation>
@@ -1784,6 +2072,18 @@
             <location filename="../ui/qml/Pages/SplitTunnelPage.qml" line="569" />
             <source>Copied nftables ruleset</source>
             <translation>Правила nftables скопированы</translation>
+        </message>
+        <message>
+            <source>Remove</source>
+            <translation>Удалить</translation>
+        </message>
+        <message>
+            <source>No applications added yet</source>
+            <translation>Приложения пока не добавлены</translation>
+        </message>
+        <message>
+            <source>Reject port 53/853 TCP/UDP outside tunnel interface</source>
+            <translation>Блокировать запросы к портам 53 и 853 (TCP/UDP) вне туннельного интерфейса</translation>
         </message>
     </context>
     <context>
@@ -1849,7 +2149,7 @@
         <message>
             <location filename="../app/tray_controller.cpp" line="188" />
             <source>Hide Lethe</source>
-            <translation>Свернуть Lethe</translation>
+            <translation>Скрыть Lethe</translation>
         </message>
         <message>
             <location filename="../app/tray_controller.cpp" line="128" />
@@ -1860,6 +2160,10 @@
             <location filename="../app/tray_controller.cpp" line="137" />
             <source>Quit</source>
             <translation>Выход</translation>
+        </message>
+        <message>
+            <source>Unlock Vault</source>
+            <translation>Разблокировать хранилище</translation>
         </message>
     </context>
     <context>
@@ -2044,6 +2348,70 @@
             <source>Timeout</source>
             <translation>Таймаут</translation>
         </message>
+        <message>
+            <source>Ping all tunnel endpoints</source>
+            <translation>Проверить пинг всех серверов</translation>
+        </message>
+        <message>
+            <source>No tunnels match the active filter</source>
+            <translation>Нет туннелей по текущему фильтру</translation>
+        </message>
+        <message>
+            <source>Clear Filters</source>
+            <translation>Сбросить фильтры</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 мс</translation>
+        </message>
+        <message>
+            <source>Disconnect</source>
+            <translation>Отключить</translation>
+        </message>
+        <message>
+            <source>Connect</source>
+            <translation>Подключить</translation>
+        </message>
+        <message>
+            <source>Failover</source>
+            <translation>Резерв</translation>
+        </message>
+        <message>
+            <source>Include in automatic failover pool</source>
+            <translation>Включить в пул автоматического резервирования</translation>
+        </message>
+        <message>
+            <source>Confirm Delete?</source>
+            <translation>Подтвердить?</translation>
+        </message>
+        <message>
+            <source>Delete tunnel profile</source>
+            <translation>Удалить профиль туннеля</translation>
+        </message>
+        <message>
+            <source>Client PublicKey (derived)</source>
+            <translation>PublicKey клиента (вычисленный)</translation>
+        </message>
+        <message>
+            <source>Derived automatically from valid PrivateKey</source>
+            <translation>Вычисляется автоматически из корректного PrivateKey</translation>
+        </message>
+        <message>
+            <source>Copy</source>
+            <translation>Копировать</translation>
+        </message>
+        <message>
+            <source>Public key copied</source>
+            <translation>Публичный ключ скопирован</translation>
+        </message>
+        <message>
+            <source>ERROR · %1</source>
+            <translation>ОШИБКА · %1</translation>
+        </message>
+        <message>
+            <source>WARN · %1</source>
+            <translation>ПРЕДУПР. · %1</translation>
+        </message>
     </context>
     <context>
         <name>VaultUnlockOverlay</name>
@@ -2071,6 +2439,29 @@
             <location filename="../ui/qml/Components/VaultUnlockOverlay.qml" line="78" />
             <source>Invalid passphrase</source>
             <translation>Неверный пароль</translation>
+        </message>
+        <message>
+            <source>Vault Unreadable</source>
+            <translation>Хранилище повреждено</translation>
+        </message>
+        <message>
+            <source>Existing vault.lthv could not be decrypted (%1). Lethe refused to overwrite it so your data is preserved. You can back it up to vault.lthv.bak and start a fresh vault.</source>
+            <translation>Не удалось расшифровать существующий файл vault.lthv (%1). Lethe не стал его перезаписывать, чтобы сохранить ваши данные. Можно сохранить копию в vault.lthv.bak и создать новое хранилище.</translation>
+        </message>
+        <message>
+            <source>Backup as vault.lthv.bak &amp; Reset Vault</source>
+            <translation>Сохранить в vault.lthv.bak и сбросить</translation>
+        </message>
+        <message>
+            <source>Failed to reset vault</source>
+            <translation>Не удалось сбросить хранилище</translation>
+        </message>
+    </context>
+    <context>
+        <name>Main</name>
+        <message>
+            <source>Drop .conf, vpn://, or QR image to import</source>
+            <translation>Перетащите .conf, ссылку vpn:// или QR-изображение для импорта</translation>
         </message>
     </context>
 </TS>

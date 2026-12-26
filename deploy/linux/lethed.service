@@ -8,9 +8,17 @@ Type=simple
 ExecStart=/usr/local/bin/lethed --socket /run/lethed/daemon.sock
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=10
 RuntimeDirectory=lethed
 RuntimeDirectoryMode=0755
-PrivateTmp=false
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
 
 [Install]
 WantedBy=multi-user.target

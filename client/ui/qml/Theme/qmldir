@@ -1,1 +1,2 @@
+module Theme
 singleton LetheTheme 1.0 LetheTheme.qml

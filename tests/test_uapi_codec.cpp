@@ -74,4 +74,53 @@ TEST(UapiCodec, ParsesGetResponseStatsAndHandshakeTimestamp) {
     EXPECT_EQ(parsed->peers[0].rxBytes, 1234567ULL);
     EXPECT_EQ(parsed->peers[0].txBytes, 765432ULL);
     EXPECT_EQ(parsed->peers[0].lastHandshakeMs, 1700000000250LL);
+
+    // Missing errno= terminator or malformed errno must fail cleanly; non-zero errno is preserved in errCode
+    EXPECT_FALSE(parseUapiStatus("listen_port=51820\n\n").has_value());
+    EXPECT_FALSE(parseUapiStatus("errno=notanumber\n\n").has_value());
+    auto errStatus = parseUapiStatus("errno=22\n\n");
+    ASSERT_TRUE(errStatus.has_value());
+    EXPECT_EQ(errStatus->errCode, 22);
+}
+
+TEST(UapiCodec, RejectsNewlineInjectionAndNormalizesRanges) {
+    auto ckp = lethe::crypto::generateKeyPair();
+    auto skp = lethe::crypto::generateKeyPair();
+
+    TunnelConfig cfg;
+    cfg.iface.privateKey = ckp->privateKeyB64;
+    cfg.iface.addresses = {u"10.8.1.2/32"_s};
+    cfg.iface.obfuscation.h1 = u" 100000 - 200000 "_s;
+    cfg.peer.publicKey = skp->publicKeyB64;
+    cfg.peer.endpointHost = u"198.51.100.20"_s;
+    cfg.peer.endpointPort = 55424;
+    cfg.peer.allowedIps = {u"0.0.0.0/0"_s};
+    cfg.peer.persistentKeepalive = u" 25 - 35 "_s;
+
+    auto okIface = serializeUapiInterface(cfg, true);
+    ASSERT_TRUE(okIface.has_value()) << okIface.error().toStdString();
+    EXPECT_TRUE(okIface->contains("h1=100000-200000\n"));
+
+    auto okPeer = serializeUapiPeer(cfg, u"198.51.100.20"_s);
+    ASSERT_TRUE(okPeer.has_value()) << okPeer.error().toStdString();
+    EXPECT_TRUE(okPeer->contains("persistent_keepalive_interval=25-35\n"));
+
+    // Newline injection in H1, I1, keepalive, endpoint, or AllowedIPs must be rejected
+    TunnelConfig badH1 = cfg;
+    badH1.iface.obfuscation.h1 = u"1000\nfwmark=0"_s;
+    EXPECT_FALSE(serializeUapiInterface(badH1, true).has_value());
+
+    TunnelConfig badI1 = cfg;
+    badI1.iface.obfuscation.i1 = u"<r 8>\nprivate_key=deadbeef"_s;
+    EXPECT_FALSE(serializeUapiInterface(badI1, true).has_value());
+
+    TunnelConfig badKa = cfg;
+    badKa.peer.persistentKeepalive = u"25\nremove=true"_s;
+    EXPECT_FALSE(serializeUapiPeer(badKa, u"198.51.100.20"_s).has_value());
+
+    EXPECT_FALSE(serializeUapiPeer(cfg, u"198.51.100.20\nremove=true"_s).has_value());
+
+    TunnelConfig badAllowed = cfg;
+    badAllowed.peer.allowedIps = {u"0.0.0.0/0\nremove=true"_s};
+    EXPECT_FALSE(serializeUapiPeer(badAllowed, u"198.51.100.20"_s).has_value());
 }

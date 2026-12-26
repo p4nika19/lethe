@@ -8,11 +8,14 @@
 #include "daemon/network/process_bypass_manager.h"
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
 #include <QTimer>
 
+#include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 
 namespace lethe::daemon {
 
@@ -23,10 +26,16 @@ public:
     explicit TunnelDaemon(QObject* parent = nullptr);
     ~TunnelDaemon() override;
 
-    std::expected<void, QString> activate(const ipc::ActivateRequest& request);
-    std::expected<void, QString> deactivate();
+    void recoverFromPreviousCrash();
+
+    std::expected<void, QString> activate(
+        const ipc::ActivateRequest& request,
+        std::optional<uint32_t> ownerUid = std::nullopt);
+    std::expected<void, QString> deactivate(bool switchingProfile = false);
     std::expected<void, QString> updateKillSwitch(const ipc::KillSwitchPolicy& policy);
-    std::expected<void, QString> updateSplitTunnel(const ipc::SplitTunnelPolicy& policy);
+    std::expected<void, QString> updateSplitTunnel(
+        const ipc::SplitTunnelPolicy& policy,
+        std::optional<uint32_t> ownerUid = std::nullopt);
 
     ipc::TelemetrySnapshot currentTelemetry() const;
     ipc::DoctorReport runDoctor() const;
@@ -39,12 +48,14 @@ private slots:
     void pollBackend();
 
 private:
-    QString resolveEndpointHost(const QString& host) const;
+    std::expected<QString, QString> resolveEndpointHost(const QString& host) const;
     QStringList computeTunnelAllowedIps(const ipc::ActivateRequest& req) const;
     QStringList computeIncludedCidrs(const ipc::ActivateRequest& req) const;
     QStringList computeExcludedCidrs(const ipc::ActivateRequest& req, const QString& endpointIp) const;
+    bool activeTunnelHasIpv6() const;
     FirewallContext buildFirewallContext(bool connected) const;
     std::expected<void, QString> applyRoutingAndSplit(int ifIndex);
+    void wipeStoredSecrets();
     void setState(ipc::TunnelState state, const QString& err = {});
 
     std::unique_ptr<ITunnelBackend> m_backend;
@@ -57,11 +68,14 @@ private:
     ipc::KillSwitchPolicy m_killSwitchPolicy;
     ipc::TelemetrySnapshot m_snapshot;
     QString m_resolvedEndpointIp;
+    mutable QHash<QString, QString> m_endpointIpCache;
+    std::optional<uint32_t> m_ownerUid;
     int m_activeIfIndex = 0;
     bool m_usingSimulation = false;
 
     QTimer m_pollTimer;
     QElapsedTimer m_rateTimer;
+    QElapsedTimer m_handshakeWaitTimer;
     quint64 m_lastRxBytes = 0;
     quint64 m_lastTxBytes = 0;
 };

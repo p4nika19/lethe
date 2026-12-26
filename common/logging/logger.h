@@ -7,6 +7,8 @@
 #include <QString>
 #include <QVector>
 
+#include <atomic>
+
 namespace lethe::log {
 
 enum class Level {
@@ -17,6 +19,7 @@ enum class Level {
 };
 
 struct Entry {
+    quint64 seq = 0;
     qint64 timestampMs = 0;
     Level level = Level::Info;
     QString component;
@@ -49,11 +52,16 @@ private:
     ~Logger() override;
 
     static constexpr int kMaxRingSize = 4000;
+    static constexpr qint64 kMaxLogFileBytes = 10LL * 1024 * 1024;
+
+    void rotateLogFileIfNeededLocked();
 
     mutable QMutex m_mutex;
     QVector<Entry> m_entries;
     QFile m_file;
-    Level m_minLevel = Level::Debug;
+    QString m_logFilePath;
+    std::atomic<int> m_minLevel{static_cast<int>(Level::Debug)};
+    quint64 m_nextSeq = 1;
 };
 
 inline void debug(const QString& component, const QString& message) {

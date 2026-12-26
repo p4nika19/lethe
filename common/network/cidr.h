@@ -43,6 +43,7 @@ struct Endpoint {
 std::expected<IpPrefix, QString> parsePrefix(QStringView text);
 std::expected<Endpoint, QString> parseEndpoint(QStringView text);
 
+QList<IpPrefix> mergePrefixes(const QList<IpPrefix>& prefixes);
 QList<IpPrefix> subtractExcluded(const QList<IpPrefix>& allowed, const QList<IpPrefix>& excluded);
 QList<IpPrefix> rfc1918AndLocalPrefixes();
 

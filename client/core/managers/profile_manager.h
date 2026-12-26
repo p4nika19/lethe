@@ -17,6 +17,7 @@ class ProfileManager final : public QObject {
 
 public:
     explicit ProfileManager(QObject* parent = nullptr);
+    ~ProfileManager() override;
 
     static QString defaultVaultPath();
 
@@ -25,14 +26,20 @@ public:
 
     bool isLocked() const { return m_locked; }
     bool isPassphraseProtected() const { return m_keyMode == crypto::VaultKeyMode::PassphraseArgon2; }
+    bool hasLoadError() const { return !m_loadError.isEmpty(); }
+    QString loadError() const { return m_loadError; }
+    QString lastSaveError() const { return m_lastSaveError; }
 
     std::expected<void, QString> load(const QString& passphrase = {});
     std::expected<void, QString> unlock(const QString& passphrase);
+    bool lock();
+    std::expected<void, QString> backupAndResetVault();
     std::expected<void, QString> setMasterPassphrase(const QString& newPassphrase);
     std::expected<void, QString> clearMasterPassphrase();
     std::expected<void, QString> save() const;
 
     const QList<TunnelProfile>& profiles() const { return m_profiles; }
+    const TunnelProfile* findPtrById(const QString& id) const;
     std::optional<TunnelProfile> findById(const QString& id) const;
     std::optional<TunnelProfile> findByName(const QString& name) const;
 
@@ -44,6 +51,7 @@ public:
     bool toggleFailoverMember(const QString& id);
     void updatePing(const QString& id, int pingMs);
     void recordTransfer(const QString& id, quint64 rxDelta, quint64 txDelta);
+    void flushTransferStats();
 
     TunnelProfile createSampleLabProfile();
 
@@ -53,17 +61,26 @@ public:
 signals:
     void profilesChanged();
     void profilePingChanged(const QString& id, int pingMs);
+    void profileTransferUpdated(const QString& id, quint64 rx, quint64 tx);
     void lockStateChanged(bool locked);
 
 private:
+    static void wipeProfileSecrets(TunnelProfile& profile);
+    void wipeProfilesInMemory();
     QByteArray serializeProfilesJson() const;
     std::expected<QList<TunnelProfile>, QString> deserializeProfilesJson(const QByteArray& bytes) const;
+    std::expected<void, QString> writeVaultWithKey(const crypto::CachedVaultKey& key) const;
+
+    static constexpr qint64 kMaxVaultFileBytes = 16LL * 1024 * 1024;
 
     QString m_vaultPath;
     QList<TunnelProfile> m_profiles;
     crypto::VaultKeyMode m_keyMode = crypto::VaultKeyMode::MachineBound;
-    QString m_activePassphrase;
+    mutable crypto::CachedVaultKey m_cachedKey;
     bool m_locked = false;
+    QString m_loadError;
+    mutable QString m_lastSaveError;
+    mutable bool m_transferStatsDirty = false;
 };
 
 } // namespace lethe::core

@@ -6,12 +6,37 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QWindow>
 
+#include <unistd.h>
+
 using namespace Qt::StringLiterals;
+
+namespace {
+
+QString singleInstanceServerName() {
+    return u"lethe-gui-instance-%1"_s.arg(static_cast<qulonglong>(::getuid()));
+}
+
+bool notifyExistingInstance(const QString& serverName) {
+    QLocalSocket probe;
+    probe.connectToServer(serverName, QIODevice::WriteOnly);
+    if (!probe.waitForConnected(200)) {
+        return false;
+    }
+    probe.write("raise\n");
+    probe.flush();
+    (void)probe.waitForBytesWritten(200);
+    probe.disconnectFromServer();
+    return true;
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
@@ -19,7 +44,7 @@ int main(int argc, char* argv[]) {
     app.setOrganizationName(u"Lethe"_s);
     app.setApplicationVersion(QString::fromLatin1(LETHE_VERSION_STR));
     app.setDesktopFileName(u"lethe"_s);
-    app.setWindowIcon(lethe::app::TrayController::renderStatusIcon(0));
+    app.setWindowIcon(QIcon(u":/icons/lethe.svg"_s));
 
     QQuickStyle::setStyle(u"Basic"_s);
 
@@ -38,20 +63,33 @@ int main(int argc, char* argv[]) {
     parser.addOption(minimizedOpt);
     parser.process(app);
 
+    // Single-instance guard: raise existing window if Lethe GUI is already running for this user
+    const QString instanceName = singleInstanceServerName();
+    if (notifyExistingInstance(instanceName)) {
+        return 0;
+    }
+    QLocalServer instanceServer;
+    QLocalServer::removeServer(instanceName);
+    instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
+    (void)instanceServer.listen(instanceName);
+
     lethe::ui::AppController controller;
     controller.initialize(false);
+
+    const bool startMinimized = parser.isSet(minimizedOpt) && controller.minimizeToTray();
 
     QQmlApplicationEngine engine;
     controller.attachQmlEngine(&engine);
     engine.addImportPath(u"qrc:/qml"_s);
     engine.rootContext()->setContextProperty(u"App"_s, &controller);
+    engine.rootContext()->setContextProperty(u"StartMinimized"_s, startMinimized);
 
     const QUrl mainUrl(u"qrc:/qml/Main.qml"_s);
     QObject::connect(
         &engine,
         &QQmlApplicationEngine::objectCreationFailed,
         &app,
-        []() { QCoreApplication::exit(-1); },
+        [] { QCoreApplication::exit(-1); },
         Qt::QueuedConnection);
     engine.load(mainUrl);
 
@@ -60,19 +98,31 @@ int main(int argc, char* argv[]) {
     }
 
     auto* window = qobject_cast<QWindow*>(engine.rootObjects().first());
-    if (window) {
-        if (parser.isSet(minimizedOpt) && controller.minimizeToTray()) {
-            window->hide();
-        }
+    lethe::app::TrayController tray(&controller, window);
+
+    // If --minimized was requested but no system tray exists, show window so the app isn't stranded hidden
+    if (window && startMinimized && !tray.isAvailable()) {
+        window->show();
     }
 
-    lethe::app::TrayController tray(&controller, window);
-    auto syncQuitPolicy = [&]() {
-        app.setQuitOnLastWindowClosed(!controller.minimizeToTray() || !tray.isAvailable());
+    QObject::connect(&instanceServer, &QLocalServer::newConnection, &tray, [&instanceServer, &tray] {
+        while (QLocalSocket* sock = instanceServer.nextPendingConnection()) {
+            sock->deleteLater();
+        }
+        tray.showAndRaiseWindow();
+    });
+
+    auto syncQuitPolicy = [&app, &controller, &tray, window, startMinimized] {
+        const bool canKeepInTray = controller.minimizeToTray() && tray.isAvailable();
+        app.setQuitOnLastWindowClosed(!canKeepInTray);
+        if (window && startMinimized && !window->isVisible() && !tray.isAvailable()) {
+            window->show();
+        }
     };
     syncQuitPolicy();
-    QObject::connect(&controller, &lethe::ui::AppController::settingsChanged, &app, syncQuitPolicy);
-    QObject::connect(&tray, &lethe::app::TrayController::availabilityChanged, &app, syncQuitPolicy);
+    // Bind context to &tray (NOT &app) so signals auto-disconnect before stack-local tray is destroyed
+    QObject::connect(&controller, &lethe::ui::AppController::settingsChanged, &tray, syncQuitPolicy);
+    QObject::connect(&tray, &lethe::app::TrayController::availabilityChanged, &tray, syncQuitPolicy);
 
     return app.exec();
 }

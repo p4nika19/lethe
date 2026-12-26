@@ -6,7 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSet>
+#include <QThread>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,49 +17,79 @@ using namespace Qt::StringLiterals;
 
 namespace {
 
-qint64 readParentPid(qint64 pid) {
-    QFile f(u"/proc/%1/stat"_s.arg(pid));
-    if (!f.open(QIODevice::ReadOnly)) {
-        return 0;
-    }
-    const QByteArray data = f.readAll();
-    const qsizetype rparen = data.lastIndexOf(')');
-    if (rparen < 0 || rparen + 2 >= data.size()) {
-        return 0;
-    }
-    const QList<QByteArray> fields = data.mid(rparen + 2).split(' ');
-    if (fields.size() < 2) {
-        return 0;
-    }
-    bool ok = false;
-    const qint64 ppid = fields[1].toLongLong(&ok);
-    return ok ? ppid : 0;
-}
-
-QString findUserSliceFallbackProcs(qint64 pid) {
+QStringList findUserSliceFallbackProcs(qint64 pid) {
+    QStringList out;
     struct stat st {};
     const QByteArray procPath = u"/proc/%1"_s.arg(pid).toUtf8();
     if (::stat(procPath.constData(), &st) != 0) {
-        return {};
+        return out;
     }
     const QString userDirPath = u"/sys/fs/cgroup/user.slice/user-%1.slice"_s.arg(st.st_uid);
     QDir userDir(userDirPath);
     if (!userDir.exists()) {
-        return {};
+        return out;
     }
-    // Prefer an existing session-*.scope leaf cgroup (never system.slice/lethed.service!)
+
+    // 1. Prefer an existing leaf scope inside user@<uid>.service/app.slice (avoids EBUSY on parent slice)
+    const QString appSlicePath = userDir.filePath(u"user@%1.service/app.slice"_s.arg(st.st_uid));
+    QDir appSliceDir(appSlicePath);
+    if (appSliceDir.exists()) {
+        const QStringList appLeaves = appSliceDir.entryList(
+            {u"*.scope"_s, u"*.service"_s}, QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QString& leaf : appLeaves) {
+            const QString procs = appSliceDir.filePath(leaf + u"/cgroup.procs"_s);
+            if (QFileInfo::exists(procs)) {
+                out.append(procs);
+                break;
+            }
+        }
+    }
+
+    // 2. Existing session-*.scope leaf cgroup (never system.slice/lethed.service!)
     const QStringList scopes = userDir.entryList({u"session-*.scope"_s}, QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString& scope : scopes) {
         const QString procs = userDir.filePath(scope + u"/cgroup.procs"_s);
         if (QFileInfo::exists(procs)) {
-            return procs;
+            out.append(procs);
         }
     }
+
+    // 3. Direct user-<uid>.slice/cgroup.procs if no subtree_control conflict
     const QString userProcs = userDir.filePath(u"cgroup.procs"_s);
     if (QFileInfo::exists(userProcs)) {
-        return userProcs;
+        out.append(userProcs);
     }
-    return {};
+    return out;
+}
+
+void evacuateCgroupDir(const QString& dirPath, bool (*restoreFn)(qint64, const QString&)) {
+    const QString procsFile = dirPath + u"/cgroup.procs"_s;
+    if (!QFileInfo::exists(procsFile)) {
+        return;
+    }
+    for (int pass = 0; pass < 4; ++pass) {
+        QFile remaining(procsFile);
+        if (!remaining.open(QIODevice::ReadOnly)) {
+            break;
+        }
+        const QList<QByteArray> lines = remaining.readAll().split('\n');
+        remaining.close();
+        int moved = 0;
+        for (const QByteArray& line : lines) {
+            bool ok = false;
+            const qint64 pid = line.trimmed().toLongLong(&ok);
+            if (ok && pid > 1 && restoreFn(pid, {})) {
+                ++moved;
+            }
+        }
+        if (moved == 0) {
+            break;
+        }
+        QThread::msleep(10);
+    }
+    if (!QDir().rmdir(dirPath) && QDir(dirPath).exists()) {
+        log::warning(u"SplitApp"_s, u"Could not remove cgroup directory %1 (may still have exiting tasks)"_s.arg(dirPath));
+    }
 }
 
 } // namespace
@@ -76,6 +106,21 @@ bool ProcessBypassManager::isCgroupV2Available() {
     return QFileInfo::exists(u"/sys/fs/cgroup/cgroup.controllers"_s);
 }
 
+void ProcessBypassManager::recoverStaleCgroup() {
+    if (!isCgroupV2Available()) {
+        return;
+    }
+    const QString curDir = QString::fromLatin1(kCgroupDir);
+    if (QDir(curDir).exists()) {
+        log::info(u"SplitApp"_s, u"Crash recovery: evacuating stale cgroup %1"_s.arg(curDir));
+        evacuateCgroupDir(curDir, &ProcessBypassManager::restorePidToOriginalCgroup);
+    }
+    const QString legacyDir = u"/sys/fs/cgroup/lethe_bypass"_s;
+    if (QDir(legacyDir).exists()) {
+        evacuateCgroupDir(legacyDir, &ProcessBypassManager::restorePidToOriginalCgroup);
+    }
+}
+
 bool ProcessBypassManager::ensureCgroupExists() const {
     const QString dirPath = QString::fromLatin1(kCgroupDir);
     if (QDir(dirPath).exists()) {
@@ -84,7 +129,7 @@ bool ProcessBypassManager::ensureCgroupExists() const {
     return QDir().mkpath(dirPath);
 }
 
-bool ProcessBypassManager::writePidToCgroup(qint64 pid, const QString& cgroupProcsPath) const {
+bool ProcessBypassManager::writePidToCgroup(qint64 pid, const QString& cgroupProcsPath) {
     QFile f(cgroupProcsPath);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Unbuffered)) {
         return false;
@@ -93,15 +138,38 @@ bool ProcessBypassManager::writePidToCgroup(qint64 pid, const QString& cgroupPro
     return f.write(data) == data.size();
 }
 
-void ProcessBypassManager::restorePidToOriginalCgroup(qint64 pid, const QString& originalRelCgroup) const {
+QSet<qint64> ProcessBypassManager::readCurrentCgroupPids() {
+    QSet<qint64> pids;
+    QFile f(QString::fromLatin1(kCgroupDir) + u"/cgroup.procs"_s);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return pids;
+    }
+    const QByteArray data = f.readAll();
+    qsizetype pos = 0;
+    while (pos < data.size()) {
+        qsizetype nl = data.indexOf('\n', pos);
+        if (nl < 0) {
+            nl = data.size();
+        }
+        bool ok = false;
+        const qint64 pid = QByteArrayView(data).sliced(pos, nl - pos).trimmed().toLongLong(&ok);
+        pos = nl + 1;
+        if (ok && pid > 1) {
+            pids.insert(pid);
+        }
+    }
+    return pids;
+}
+
+bool ProcessBypassManager::restorePidToOriginalCgroup(qint64 pid, const QString& originalRelCgroup) {
     if (!QFileInfo::exists(u"/proc/%1"_s.arg(pid))) {
-        return;
+        return false;
     }
 
     // Protect against PID reuse: only migrate if the PID is actually still inside our cgroup
     const QString curCg = sys::readProcessCgroupV2Path(pid);
     if (curCg != QString::fromLatin1(kCgroupName) && curCg != u"lethe_bypass"_s) {
-        return;
+        return false;
     }
 
     QStringList candidates;
@@ -112,24 +180,33 @@ void ProcessBypassManager::restorePidToOriginalCgroup(qint64 pid, const QString&
         candidates.append(u"/sys/fs/cgroup/"_s + originalRelCgroup + u"/cgroup.procs"_s);
     }
 
-    // Fall back to user's own session scope or init.scope (NEVER system.slice/lethed.service!)
-    const QString userFallback = findUserSliceFallbackProcs(pid);
-    if (!userFallback.isEmpty()) {
-        candidates.append(userFallback);
-    }
+    candidates.append(findUserSliceFallbackProcs(pid));
     candidates.append(u"/sys/fs/cgroup/init.scope/cgroup.procs"_s);
     candidates.append(u"/sys/fs/cgroup/cgroup.procs"_s);
 
     for (const QString& procsPath : candidates) {
         if (QFileInfo::exists(procsPath) && writePidToCgroup(pid, procsPath)) {
-            return;
+            return true;
         }
     }
+    return false;
 }
 
-std::expected<void, QString> ProcessBypassManager::start(const QStringList& targetExecutables) {
+std::expected<void, QString> ProcessBypassManager::start(
+    const QStringList& targetExecutables,
+    std::optional<uint32_t> ownerUid) {
     m_targetExecutables = targetExecutables;
-    if (m_targetExecutables.isEmpty()) {
+    m_canonicalTargets = sys::canonicalizeExecutableTargets(targetExecutables);
+    // Reject migrating root or system service UIDs (< 1000); scope strictly to requesting desktop user
+    if (ownerUid.has_value() && *ownerUid >= 1000U) {
+        m_ownerUid = ownerUid;
+    } else if (!ownerUid.has_value()) {
+        m_ownerUid.reset();
+    } else {
+        m_ownerUid.reset();
+    }
+
+    if (m_canonicalTargets.isEmpty()) {
         stop();
         return {};
     }
@@ -152,79 +229,52 @@ std::expected<void, QString> ProcessBypassManager::start(const QStringList& targ
     return {};
 }
 
-void ProcessBypassManager::updateExecutables(const QStringList& targetExecutables) {
-    m_targetExecutables = targetExecutables;
-    if (m_targetExecutables.isEmpty()) {
-        stop();
-        return;
-    }
-    if (!m_active) {
-        (void)start(targetExecutables);
-        return;
-    }
-    scanAndAssign();
-}
-
 void ProcessBypassManager::stop() {
     m_timer.stop();
     if (!m_active) {
         return;
     }
 
-    // Restore every tracked PID to its original systemd cgroup
     for (auto it = m_originalCgroups.cbegin(); it != m_originalCgroups.cend(); ++it) {
-        restorePidToOriginalCgroup(it.key(), it.value());
+        (void)restorePidToOriginalCgroup(it.key(), it.value());
     }
     m_originalCgroups.clear();
 
-    // Evacuate any remaining child PIDs forked inside our cgroup (retry up to 3 passes against fork races)
-    const QString procsFile = QString::fromLatin1(kCgroupDir) + u"/cgroup.procs"_s;
-    for (int pass = 0; pass < 3; ++pass) {
-        QFile remaining(procsFile);
-        if (!remaining.open(QIODevice::ReadOnly)) {
-            break;
-        }
-        const QList<QByteArray> lines = remaining.readAll().split('\n');
-        remaining.close();
-        int moved = 0;
-        for (const QByteArray& line : lines) {
-            bool ok = false;
-            const qint64 pid = line.trimmed().toLongLong(&ok);
-            if (ok && pid > 1) {
-                restorePidToOriginalCgroup(pid, {});
-                ++moved;
-            }
-        }
-        if (moved == 0) {
-            break;
-        }
+    evacuateCgroupDir(QString::fromLatin1(kCgroupDir), &ProcessBypassManager::restorePidToOriginalCgroup);
+    if (QDir(u"/sys/fs/cgroup/lethe_bypass"_s).exists()) {
+        evacuateCgroupDir(u"/sys/fs/cgroup/lethe_bypass"_s, &ProcessBypassManager::restorePidToOriginalCgroup);
     }
 
-    (void)QDir().rmdir(QString::fromLatin1(kCgroupDir));
-    (void)QDir().rmdir(u"/sys/fs/cgroup/lethe_bypass"_s);
+    m_canonicalTargets.clear();
+    m_ownerUid.reset();
     m_active = false;
 }
 
 void ProcessBypassManager::scanAndAssign() {
-    if (!m_active || m_targetExecutables.isEmpty()) {
+    if (!m_active || m_canonicalTargets.isEmpty()) {
         return;
     }
 
     const QString procsFile = QString::fromLatin1(kCgroupDir) + u"/cgroup.procs"_s;
     const QString selfName = QString::fromLatin1(kCgroupName);
-    const QList<qint64> matchedList = sys::findPidsByExecutablePaths(m_targetExecutables, true);
+
+    // Scope strictly to requesting user UID (when known) and ALWAYS reject root/system.slice!
+    const QList<qint64> matchedList = sys::findPidsByCanonicalTargets(
+        m_canonicalTargets, true, m_ownerUid, true);
     const QSet<qint64> matchedSet(matchedList.cbegin(), matchedList.cend());
 
-    // 1. Move any previously assigned PIDs that are no longer in the target list back to their original cgroup
+    // Single read of cgroup.procs avoids per-PID /proc/<pid>/cgroup opens AND catches orphaned children
+    const QSet<qint64> currentInCgroup = readCurrentCgroupPids();
+
     int restoredCount = 0;
     for (auto it = m_originalCgroups.begin(); it != m_originalCgroups.end();) {
         const qint64 pid = it.key();
-        if (!QFileInfo::exists(u"/proc/%1"_s.arg(pid))) {
+        if (!currentInCgroup.contains(pid)) {
             it = m_originalCgroups.erase(it);
             continue;
         }
         if (!matchedSet.contains(pid)) {
-            restorePidToOriginalCgroup(pid, it.value());
+            (void)restorePidToOriginalCgroup(pid, it.value());
             it = m_originalCgroups.erase(it);
             ++restoredCount;
         } else {
@@ -232,22 +282,29 @@ void ProcessBypassManager::scanAndAssign() {
         }
     }
 
-    // 2. Assign newly matched PIDs (and record original cgroup only after successful move)
+    // Also evacuate any untracked/reparented PIDs sitting in lethe_split that no longer match
+    for (const qint64 pid : currentInCgroup) {
+        if (!matchedSet.contains(pid) && !m_originalCgroups.contains(pid)) {
+            if (restorePidToOriginalCgroup(pid, {})) {
+                ++restoredCount;
+            }
+        }
+    }
+
     int newlyMoved = 0;
     for (const qint64 pid : matchedList) {
-        const QString currentCg = sys::readProcessCgroupV2Path(pid);
-        if (currentCg == selfName) {
+        if (currentInCgroup.contains(pid)) {
             if (!m_originalCgroups.contains(pid)) {
-                // Inherit original cgroup from parent PID if spawned inside lethe_split
-                const qint64 ppid = readParentPid(pid);
+                const qint64 ppid = sys::readProcessParentPid(pid);
                 const QString inherited = m_originalCgroups.value(ppid);
                 m_originalCgroups.insert(pid, inherited);
             }
             continue;
         }
+        const QString originalCg = sys::readProcessCgroupV2Path(pid);
         if (writePidToCgroup(pid, procsFile)) {
             if (!m_originalCgroups.contains(pid)) {
-                m_originalCgroups.insert(pid, currentCg);
+                m_originalCgroups.insert(pid, originalCg);
             }
             ++newlyMoved;
         }

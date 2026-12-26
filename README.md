@@ -63,7 +63,28 @@ sudo ./build/linux/x86_64/release/lethed --socket /run/lethed/daemon.sock
 
 ## System Installation (Linux)
 
-Use the interactive installer script to install, update, check status, or uninstall Lethe (`lethe`, `lethed`, `lethe-ctl`, `systemd` service, desktop entry, icon, and Polkit policy):
+### Quick One-Line Install (`curl`)
+
+Clones the repository into a temporary directory, compiles the release binaries, and installs `lethe`, `lethed`, `lethe-ctl`, systemd service, desktop entry, icon, and Polkit policy:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/p4nika19/lethe/main/install.sh | bash
+```
+
+You can also pass flags directly to update, check status, or uninstall:
+
+```bash
+# Update to latest main
+curl -fsSL https://raw.githubusercontent.com/p4nika19/lethe/main/install.sh | bash -s -- --update
+
+# Check installation status / uninstall
+curl -fsSL https://raw.githubusercontent.com/p4nika19/lethe/main/install.sh | bash -s -- --status
+curl -fsSL https://raw.githubusercontent.com/p4nika19/lethe/main/install.sh | bash -s -- --uninstall
+```
+
+### Local Interactive Installer
+
+From an existing clone, run the interactive installer menu:
 
 ```bash
 ./install.sh

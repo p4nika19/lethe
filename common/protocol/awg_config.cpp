@@ -21,6 +21,16 @@ constexpr int kWgResponseSize = 92;
 constexpr int kWgCookieSize = 64;
 constexpr int kWgTransportOverhead = 32;
 
+bool hasControlChars(QStringView sv) {
+    for (const QChar c : sv) {
+        const ushort u = c.unicode();
+        if (u < 0x20U || u == 0x7FU) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool isAwg31BoolEnabled(QStringView val) {
     const QString s = val.trimmed().toString().toLower();
     return !s.isEmpty() && s != u"off"_s && s != u"0"_s && s != u"false"_s;
@@ -125,6 +135,9 @@ bool parseBoolFlag(QStringView value) {
 }
 
 std::expected<RangeValue, QString> RangeValue::parse(QStringView text) {
+    if (hasControlChars(text)) {
+        return std::unexpected(u"Range value contains invalid control characters"_s);
+    }
     const QString trimmed = text.trimmed().toString();
     if (trimmed.isEmpty()) {
         return std::unexpected(u"Empty numeric or range value"_s);
@@ -172,6 +185,11 @@ QString RangeValue::toString() const {
 
 CpsInspection inspectCpsSignature(QStringView expression) {
     CpsInspection res;
+    if (hasControlChars(expression)) {
+        res.valid = false;
+        res.error = u"CPS signature contains invalid control characters"_s;
+        return res;
+    }
     const QString trimmed = expression.trimmed().toString();
     if (trimmed.isEmpty()) {
         return res;
@@ -287,8 +305,8 @@ bool ObfuscationParams::hasAnyAwgParams() const {
         || !rejectAfterTime.trimmed().isEmpty()
         || !keepaliveTimeout.trimmed().isEmpty()
         || !maxHandshakeAttempts.trimmed().isEmpty()
-        || !randomTrailers.trimmed().isEmpty()
-        || !disableCookies.trimmed().isEmpty();
+        || isAwg31BoolEnabled(randomTrailers)
+        || isAwg31BoolEnabled(disableCookies);
 }
 
 ProtocolVersion ObfuscationParams::detectVersion() const {
@@ -550,9 +568,9 @@ ValidationReport TunnelConfig::validate() const {
 
     if (peer.endpointHost.trimmed().isEmpty()) {
         addErr(u"Endpoint"_s, u"Peer endpoint host is required"_s);
-    } else if (peer.endpointHost.contains(u'\n') || peer.endpointHost.contains(u'\r')
-               || peer.endpointHost.contains(u'\0')) {
-        addErr(u"Endpoint"_s, u"Peer endpoint host contains invalid control characters"_s);
+    } else if (hasControlChars(peer.endpointHost) || peer.endpointHost.trimmed().startsWith(u'-')
+               || peer.endpointHost.contains(u' ')) {
+        addErr(u"Endpoint"_s, u"Peer endpoint host contains invalid characters"_s);
     }
     if (peer.endpointPort == 0) {
         addErr(u"Endpoint"_s, u"Peer endpoint port must be in 1..65535"_s);
@@ -745,7 +763,7 @@ std::expected<TunnelConfig, QString> parseWgConf(QStringView text, QStringView f
     cfg.peer.allowedIps.clear();
     cfg.peer.persistentKeepalive.clear();
 
-    enum class Section { None, Interface, Peer };
+    enum class Section : uint8_t { None, Interface, Peer };
     Section section = Section::None;
     bool sawInterface = false;
     bool sawPeer = false;
@@ -766,6 +784,10 @@ std::expected<TunnelConfig, QString> parseWgConf(QStringView text, QStringView f
                 section = Section::Interface;
                 sawInterface = true;
             } else if (header == u"peer"_s) {
+                if (sawPeer) {
+                    return std::unexpected(
+                        u"Line %1: multiple [Peer] sections are not supported in a single profile"_s.arg(lineNo));
+                }
                 section = Section::Peer;
                 sawPeer = true;
             } else {
@@ -1005,14 +1027,38 @@ std::expected<QByteArray, QString> serializeUapiInterface(
             out += '\n';
         }
     };
-    auto writeStr = [&](const char* key, const QString& v) {
+    auto writeRange = [&](const char* key, const QString& v) -> std::expected<void, QString> {
         const QString t = v.trimmed();
-        if (!t.isEmpty()) {
-            out += key;
-            out += '=';
-            out += t.toUtf8();
-            out += '\n';
+        if (t.isEmpty()) {
+            return {};
         }
+        auto parsed = RangeValue::parse(v);
+        if (!parsed) {
+            return std::unexpected(u"Invalid UAPI field '%1': %2"_s.arg(QString::fromLatin1(key), parsed.error()));
+        }
+        out += key;
+        out += '=';
+        out += parsed->toString().toLatin1();
+        out += '\n';
+        return {};
+    };
+    auto writeCps = [&](const char* key, const QString& v) -> std::expected<void, QString> {
+        if (hasControlChars(v)) {
+            return std::unexpected(u"Invalid control characters in UAPI field '%1'"_s.arg(QString::fromLatin1(key)));
+        }
+        const QString t = v.trimmed();
+        if (t.isEmpty()) {
+            return {};
+        }
+        const auto insp = inspectCpsSignature(t);
+        if (!insp.valid) {
+            return std::unexpected(u"Invalid CPS field '%1': %2"_s.arg(QString::fromLatin1(key), insp.error));
+        }
+        out += key;
+        out += '=';
+        out += t.toUtf8();
+        out += '\n';
+        return {};
     };
 
     writeOpt("jc", o.jc);
@@ -1022,30 +1068,47 @@ std::expected<QByteArray, QString> serializeUapiInterface(
     writeOpt("s2", o.s2);
     writeOpt("s3", o.s3);
     writeOpt("s4", o.s4);
-    writeStr("h1", o.h1);
-    writeStr("h2", o.h2);
-    writeStr("h3", o.h3);
-    writeStr("h4", o.h4);
-    writeStr("i1", o.i1);
-    writeStr("i2", o.i2);
-    writeStr("i3", o.i3);
-    writeStr("i4", o.i4);
-    writeStr("i5", o.i5);
+
+    for (const auto& [k, v] : std::array<std::pair<const char*, const QString&>, 4>{{
+             {"h1", o.h1}, {"h2", o.h2}, {"h3", o.h3}, {"h4", o.h4},
+         }}) {
+        if (auto r = writeRange(k, v); !r) {
+            crypto::secureWipe(out);
+            return std::unexpected(r.error());
+        }
+    }
+    for (const auto& [k, v] : std::array<std::pair<const char*, const QString&>, 5>{{
+             {"i1", o.i1}, {"i2", o.i2}, {"i3", o.i3}, {"i4", o.i4}, {"i5", o.i5},
+         }}) {
+        if (auto r = writeCps(k, v); !r) {
+            crypto::secureWipe(out);
+            return std::unexpected(r.error());
+        }
+    }
 
     if (!o.headerProtectionKey.trimmed().isEmpty()) {
         auto hpkHex = crypto::keyBase64ToHex(o.headerProtectionKey);
         if (!hpkHex) {
+            crypto::secureWipe(out);
             return std::unexpected(u"Invalid HeaderProtectionKey: %1"_s.arg(hpkHex.error()));
         }
         out += "header_protection_key=" + hpkHex->toLatin1() + "\n";
+        crypto::secureWipe(*hpkHex);
     }
 
-    writeStr("content_padding_addition", o.contentPaddingAddition);
-    writeStr("rekey_after_time", o.rekeyAfterTime);
-    writeStr("rekey_timeout", o.rekeyTimeout);
-    writeStr("reject_after_time", o.rejectAfterTime);
-    writeStr("keepalive_timeout", o.keepaliveTimeout);
-    writeStr("max_handshake_attempts", o.maxHandshakeAttempts);
+    for (const auto& [k, v] : std::array<std::pair<const char*, const QString&>, 6>{{
+             {"content_padding_addition", o.contentPaddingAddition},
+             {"rekey_after_time", o.rekeyAfterTime},
+             {"rekey_timeout", o.rekeyTimeout},
+             {"reject_after_time", o.rejectAfterTime},
+             {"keepalive_timeout", o.keepaliveTimeout},
+             {"max_handshake_attempts", o.maxHandshakeAttempts},
+         }}) {
+        if (auto r = writeRange(k, v); !r) {
+            crypto::secureWipe(out);
+            return std::unexpected(r.error());
+        }
+    }
 
     if (!o.randomTrailers.trimmed().isEmpty()) {
         out += "random_trailers=";
@@ -1056,6 +1119,7 @@ std::expected<QByteArray, QString> serializeUapiInterface(
         out += parseBoolFlag(o.disableCookies) ? "1\n" : "0\n";
     }
 
+    crypto::secureWipe(*privHex);
     out += '\n';
     return out;
 }
@@ -1077,14 +1141,20 @@ std::expected<QByteArray, QString> serializeUapiPeer(
     if (!cfg.peer.presharedKey.trimmed().isEmpty()) {
         auto pskHex = crypto::keyBase64ToHex(cfg.peer.presharedKey);
         if (!pskHex) {
+            crypto::secureWipe(out);
             return std::unexpected(u"Invalid PresharedKey: %1"_s.arg(pskHex.error()));
         }
         out += "preshared_key=" + pskHex->toLatin1() + "\n";
+        crypto::secureWipe(*pskHex);
     }
 
     const QString epHost = resolvedEndpointIp.trimmed().isEmpty()
         ? cfg.peer.endpointHost.trimmed()
         : resolvedEndpointIp.trimmed().toString();
+    if (hasControlChars(epHost) || epHost.contains(u' ')) {
+        crypto::secureWipe(out);
+        return std::unexpected(u"Endpoint host contains invalid characters"_s);
+    }
     if (!epHost.isEmpty() && cfg.peer.endpointPort > 0) {
         if (epHost.contains(u':') && !epHost.startsWith(u'[')) {
             out += "endpoint=[" + epHost.toLatin1() + "]:" + QByteArray::number(cfg.peer.endpointPort) + "\n";
@@ -1099,13 +1169,19 @@ std::expected<QByteArray, QString> serializeUapiPeer(
     for (const QString& cidr : ips) {
         auto parsed = net::parsePrefix(cidr);
         if (!parsed) {
+            crypto::secureWipe(out);
             return std::unexpected(u"Invalid AllowedIP '%1': %2"_s.arg(cidr, parsed.error()));
         }
         out += "allowed_ip=" + parsed->toString().toLatin1() + "\n";
     }
 
     if (!cfg.peer.persistentKeepalive.trimmed().isEmpty()) {
-        out += "persistent_keepalive_interval=" + cfg.peer.persistentKeepalive.trimmed().toLatin1() + "\n";
+        auto ka = RangeValue::parse(cfg.peer.persistentKeepalive);
+        if (!ka || ka->max > 65535) {
+            crypto::secureWipe(out);
+            return std::unexpected(u"Invalid PersistentKeepalive for UAPI"_s);
+        }
+        out += "persistent_keepalive_interval=" + ka->toString().toLatin1() + "\n";
     }
 
     out += '\n';
@@ -1127,8 +1203,9 @@ std::expected<UapiDeviceStatus, QString> parseUapiStatus(QByteArrayView rawRespo
     qint64 pendingHandshakeSec = 0;
     qint64 pendingHandshakeNsec = 0;
     bool hasHandshake = false;
+    bool sawErrno = false;
 
-    auto flushHandshake = [&]() {
+    auto flushHandshake = [&] {
         if (currentPeer && hasHandshake) {
             currentPeer->lastHandshakeMs = pendingHandshakeSec * 1000LL + pendingHandshakeNsec / 1000000LL;
         }
@@ -1137,9 +1214,15 @@ std::expected<UapiDeviceStatus, QString> parseUapiStatus(QByteArrayView rawRespo
         hasHandshake = false;
     };
 
-    const QList<QByteArray> lines = QByteArray(rawResponse.data(), rawResponse.size()).split('\n');
-    for (const QByteArray& raw : lines) {
-        const QByteArray line = raw.trimmed();
+    qsizetype pos = 0;
+    const qsizetype total = rawResponse.size();
+    while (pos < total) {
+        qsizetype nl = rawResponse.indexOf('\n', pos);
+        if (nl < 0) {
+            nl = total;
+        }
+        QByteArrayView line = rawResponse.sliced(pos, nl - pos).trimmed();
+        pos = nl + 1;
         if (line.isEmpty()) {
             continue;
         }
@@ -1147,11 +1230,17 @@ std::expected<UapiDeviceStatus, QString> parseUapiStatus(QByteArrayView rawRespo
         if (eq <= 0) {
             continue;
         }
-        const QByteArray key = line.left(eq);
-        const QByteArray val = line.mid(eq + 1);
+        const QByteArrayView key = line.sliced(0, eq);
+        const QByteArrayView val = line.sliced(eq + 1);
 
         if (key == "errno") {
-            status.errCode = val.toInt();
+            bool ok = false;
+            const int code = val.toInt(&ok);
+            if (!ok) {
+                return std::unexpected(u"Malformed errno in UAPI response"_s);
+            }
+            status.errCode = code;
+            sawErrno = true;
         } else if (key == "listen_port") {
             status.listenPort = static_cast<uint16_t>(val.toUInt());
         } else if (key == "fwmark") {
@@ -1186,6 +1275,9 @@ std::expected<UapiDeviceStatus, QString> parseUapiStatus(QByteArrayView rawRespo
     }
 
     flushHandshake();
+    if (!sawErrno) {
+        return std::unexpected(u"Incomplete UAPI response (missing errno)"_s);
+    }
     return status;
 }
 

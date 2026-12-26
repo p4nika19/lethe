@@ -4,6 +4,7 @@
 
 #include <QImage>
 #include <QString>
+#include <QStringList>
 #include <QStringView>
 
 #include <expected>
@@ -30,6 +31,8 @@ public:
 
     static std::expected<ImportResult, QString> importFromFile(const QString& filePath);
     static std::expected<ImportResult, QString> importFromQrImage(const QImage& image);
+    static std::expected<ImportResult, QString> importFromMultiPartQrChunks(
+        const QStringList& rawChunks);
 
     static std::expected<void, QString> exportToConfFile(
         const protocol::TunnelConfig& cfg,

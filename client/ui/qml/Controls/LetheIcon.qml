@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Shapes
 import Theme
 
 Item {
@@ -11,8 +10,6 @@ Item {
 
     implicitWidth: size
     implicitHeight: size
-    width: size
-    height: size
 
     function svgPathFor(iconName) {
         switch (iconName) {
@@ -66,29 +63,37 @@ Item {
             return "M6 6l12 12M18 6L6 18"
         case "sliders":
             return "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M11 16v4"
+        case "pause":
+            return "M7 5h3v14H7zM14 5h3v14h-3z"
+        case "play":
+            return "M7 5l12 7-12 7z"
+        case "eye":
+            return "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"
+        case "eye-off":
+            return "M3 3l18 18M10.6 10.6a3 3 0 0 0 4.2 4.2M9.9 5.2A10.4 10.4 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-4.1 4.9M6.6 6.6C3.9 8.5 2 12 2 12s4 7 10 7c1.6 0 3.1-.4 4.4-1.1"
         default:
             return "M4 12h16"
         }
     }
 
-    Shape {
+    function encodeColor(c) {
+        const s = String(c)
+        return s.replace("#", "%23")
+    }
+
+    // Crisp HiDPI SVG texture — obeys ancestor clip: true on every Qt 6 scenegraph backend
+    Image {
         anchors.fill: parent
-        antialiasing: true
-        transform: Scale {
-            xScale: root.width / 24.0
-            yScale: root.height / 24.0
-        }
-
-        ShapePath {
-            strokeWidth: root.strokeWidth * (24.0 / Math.max(12, root.size))
-            strokeColor: root.color
-            fillColor: "transparent"
-            capStyle: ShapePath.RoundCap
-            joinStyle: ShapePath.RoundJoin
-
-            PathSvg {
-                path: root.svgPathFor(root.name)
-            }
-        }
+        source: "data:image/svg+xml;utf8,"
+            + "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' "
+            + "stroke='" + root.encodeColor(root.color) + "' "
+            + "stroke-width='" + (root.strokeWidth * (24.0 / Math.max(12, root.size))).toFixed(2) + "' "
+            + "stroke-linecap='round' stroke-linejoin='round'>"
+            + "<path d='" + root.svgPathFor(root.name) + "'/></svg>"
+        sourceSize.width: Math.max(16, Math.round(root.size * 2))
+        sourceSize.height: Math.max(16, Math.round(root.size * 2))
+        fillMode: Image.PreserveAspectFit
+        smooth: true
+        mipmap: true
     }
 }

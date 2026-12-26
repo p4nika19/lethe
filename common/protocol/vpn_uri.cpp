@@ -12,6 +12,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <vector>
 
 namespace lethe::protocol {
@@ -21,7 +22,7 @@ using namespace Qt::StringLiterals;
 namespace {
 
 constexpr int16_t kQrChunkMagic = 1984;
-constexpr qsizetype kMaxDecompressedBytes = 8 * 1024 * 1024;
+constexpr qsizetype kMaxDecompressedBytes = 8LL * 1024 * 1024;
 
 std::expected<QByteArray, QString> zlibCompressWithBe32Header(const QByteArray& input, int level = 8) {
     uLongf bound = compressBound(static_cast<uLong>(input.size()));
@@ -81,12 +82,17 @@ std::expected<QByteArray, QString> zlibDecompressAfterBe32Header(const QByteArra
     return output;
 }
 
-QByteArray decodeBase64UrlFlexible(QStringView encoded) {
+std::expected<QByteArray, QString> decodeBase64UrlFlexible(QStringView encoded) {
     QByteArray bytes = encoded.trimmed().toString().toLatin1();
     bytes.replace('+', '-');
     bytes.replace('/', '_');
     const auto res = QByteArray::fromBase64Encoding(
-        bytes, QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+        bytes,
+        QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals
+            | QByteArray::AbortOnBase64DecodingErrors);
+    if (res.decodingStatus != QByteArray::Base64DecodingStatus::Ok || res.decoded.isEmpty()) {
+        return std::unexpected(u"Failed to Base64URL-decode payload"_s);
+    }
     return res.decoded;
 }
 
@@ -368,8 +374,9 @@ bool isVpnUri(QStringView text) {
 }
 
 std::expected<QString, QString> encodeVpnUri(const TunnelConfig& cfg) {
-    const QByteArray jsonBytes = buildAmneziaJsonBytes(cfg);
+    QByteArray jsonBytes = buildAmneziaJsonBytes(cfg);
     auto compressed = zlibCompressWithBe32Header(jsonBytes, 8);
+    crypto::secureWipe(jsonBytes);
     if (!compressed) {
         return std::unexpected(compressed.error());
     }
@@ -385,29 +392,32 @@ std::expected<TunnelConfig, QString> decodeVpnUri(QStringView uri) {
         return std::unexpected(u"Empty vpn:// payload"_s);
     }
 
-    const QByteArray decoded = decodeBase64UrlFlexible(trimmed);
-    if (decoded.isEmpty()) {
+    auto decoded = decodeBase64UrlFlexible(trimmed);
+    if (!decoded) {
         return std::unexpected(u"Failed to Base64URL-decode vpn:// string"_s);
     }
 
     QByteArray jsonBytes;
-    if (auto inflated = zlibDecompressAfterBe32Header(decoded)) {
-        jsonBytes = *inflated;
-    } else if (decoded.trimmed().startsWith('{')) {
-        jsonBytes = decoded;
+    if (auto inflated = zlibDecompressAfterBe32Header(*decoded)) {
+        jsonBytes = std::move(*inflated);
+    } else if (decoded->trimmed().startsWith('{')) {
+        jsonBytes = *decoded;
     } else {
         return std::unexpected(u"Could not inflate vpn:// payload: %1"_s.arg(inflated.error()));
     }
 
-    return parseAmneziaJson(jsonBytes);
+    auto parsed = parseAmneziaJson(jsonBytes);
+    crypto::secureWipe(jsonBytes);
+    return parsed;
 }
 
 std::expected<QStringList, QString> encodeMultiPartQrPayloads(const TunnelConfig& cfg, int maxChunkBytes) {
     if (maxChunkBytes < 64) {
         return std::unexpected(u"QR chunk size must be at least 64 bytes"_s);
     }
-    const QByteArray jsonBytes = buildAmneziaJsonBytes(cfg);
+    QByteArray jsonBytes = buildAmneziaJsonBytes(cfg);
     auto compressed = zlibCompressWithBe32Header(jsonBytes, 8);
+    crypto::secureWipe(jsonBytes);
     if (!compressed) {
         return std::unexpected(compressed.error());
     }
@@ -444,10 +454,11 @@ std::expected<QStringList, QString> encodeMultiPartQrPayloads(const TunnelConfig
 }
 
 std::expected<QrChunk, QString> decodeQrChunk(QStringView encodedChunk) {
-    const QByteArray raw = decodeBase64UrlFlexible(encodedChunk);
-    if (raw.size() < 8) {
+    auto rawRes = decodeBase64UrlFlexible(encodedChunk);
+    if (!rawRes || rawRes->size() < 8) {
         return std::unexpected(u"QR chunk frame is too short"_s);
     }
+    const QByteArray& raw = *rawRes;
 
     QDataStream ds(raw);
     ds.setByteOrder(QDataStream::BigEndian);
@@ -475,6 +486,9 @@ std::expected<TunnelConfig, QString> reassembleMultiPartQr(const QList<QrChunk>&
         return std::unexpected(u"No QR chunks provided"_s);
     }
     const uint8_t total = chunks.first().totalChunks;
+    if (total == 0) {
+        return std::unexpected(u"Invalid QR chunk count (0)"_s);
+    }
     std::vector<QByteArray> ordered(total);
     std::vector<bool> seen(total, false);
 
@@ -501,7 +515,9 @@ std::expected<TunnelConfig, QString> reassembleMultiPartQr(const QList<QrChunk>&
     if (!inflated) {
         return std::unexpected(inflated.error());
     }
-    return parseAmneziaJson(*inflated);
+    auto parsed = parseAmneziaJson(*inflated);
+    crypto::secureWipe(*inflated);
+    return parsed;
 }
 
 } // namespace lethe::protocol

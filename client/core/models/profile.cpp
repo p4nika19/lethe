@@ -3,6 +3,8 @@
 #include <QDateTime>
 #include <QUuid>
 
+#include <algorithm>
+
 namespace lethe::core {
 
 using namespace Qt::StringLiterals;
@@ -47,8 +49,8 @@ TunnelProfile TunnelProfile::fromJson(const QJsonObject& obj) {
     p.lastPingMs = (savedPing == kPingInProgress) ? kPingUnknown : savedPing;
     p.createdAtMs = obj.value(u"createdAtMs"_s).toInteger(0);
     p.lastUsedAtMs = obj.value(u"lastUsedAtMs"_s).toInteger(0);
-    p.totalRxBytes = static_cast<quint64>(obj.value(u"totalRxBytes"_s).toInteger(0));
-    p.totalTxBytes = static_cast<quint64>(obj.value(u"totalTxBytes"_s).toInteger(0));
+    p.totalRxBytes = static_cast<quint64>(std::max<qint64>(0, obj.value(u"totalRxBytes"_s).toInteger(0)));
+    p.totalTxBytes = static_cast<quint64>(std::max<qint64>(0, obj.value(u"totalTxBytes"_s).toInteger(0)));
     return p;
 }
 

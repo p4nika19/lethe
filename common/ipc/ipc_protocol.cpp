@@ -3,7 +3,11 @@
 #include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QStandardPaths>
+
+#include <unistd.h>
+#include <algorithm>
 
 namespace lethe::ipc {
 
@@ -156,8 +160,8 @@ TelemetrySnapshot TelemetrySnapshot::fromJson(const QJsonObject& obj) {
     s.endpoint = obj.value(u"endpoint"_s).toString();
     s.assignedIp = obj.value(u"assignedIp"_s).toString();
     s.protocolVersion = obj.value(u"protocolVersion"_s).toString();
-    s.rxBytes = static_cast<quint64>(obj.value(u"rxBytes"_s).toInteger(0));
-    s.txBytes = static_cast<quint64>(obj.value(u"txBytes"_s).toInteger(0));
+    s.rxBytes = static_cast<quint64>(std::max<qint64>(0, obj.value(u"rxBytes"_s).toInteger(0)));
+    s.txBytes = static_cast<quint64>(std::max<qint64>(0, obj.value(u"txBytes"_s).toInteger(0)));
     s.rxBytesPerSec = obj.value(u"rxBytesPerSec"_s).toDouble(0.0);
     s.txBytesPerSec = obj.value(u"txBytesPerSec"_s).toDouble(0.0);
     s.connectedSinceMs = obj.value(u"connectedSinceMs"_s).toInteger(0);
@@ -229,11 +233,39 @@ QString userDaemonSocketPath() {
     if (!runtimeDir.isEmpty()) {
         return QDir(runtimeDir).filePath(u"lethed.sock"_s);
     }
-    return u"/tmp/lethed-user.sock"_s;
+    return u"/tmp/lethed-%1/daemon.sock"_s.arg(static_cast<qulonglong>(::getuid()));
 }
 
 QStringList candidateSocketPaths() {
     return {systemDaemonSocketPath(), userDaemonSocketPath()};
+}
+
+bool isValidTunnelInterfaceName(QStringView name) {
+    const QString s = name.trimmed().toString();
+    static const QRegularExpression re(uR"(^[A-Za-z0-9_-]{1,15}$)"_s);
+    return re.match(s).hasMatch();
+}
+
+QString sanitizeCgroupRelPath(QStringView raw) {
+    QString s = raw.trimmed().toString();
+    while (s.startsWith(u'/')) {
+        s.remove(0, 1);
+    }
+    while (s.endsWith(u'/')) {
+        s.chop(1);
+    }
+    // Collapse consecutive slashes so cgroupv2 level count matches nftables
+    while (s.contains(u"//"_s)) {
+        s.replace(u"//"_s, u"/"_s);
+    }
+    if (s.isEmpty() || s.contains(u".."_s)) {
+        return {};
+    }
+    static const QRegularExpression valid(uR"(^[A-Za-z0-9._/@:\\-]+$)"_s);
+    if (!valid.match(s).hasMatch()) {
+        return {};
+    }
+    return s;
 }
 
 QByteArray encodeFrame(const QJsonObject& message) {

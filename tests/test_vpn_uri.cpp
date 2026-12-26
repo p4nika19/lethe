@@ -109,4 +109,12 @@ TEST(VpnUri, MultiPartQrChunkSplitAndOutOfOrderReassembly) {
     // Missing chunk must fail cleanly
     chunks.removeFirst();
     EXPECT_FALSE(reassembleMultiPartQr(chunks).has_value());
+
+    // Zero total or invalid Base64URL must be rejected strictly
+    QrChunk badZero;
+    badZero.chunkIndex = 0;
+    badZero.totalChunks = 0;
+    badZero.payload = "abc";
+    EXPECT_FALSE(reassembleMultiPartQr({badZero}).has_value());
+    EXPECT_FALSE(decodeVpnUri(u"vpn://not!valid@base64#payload"_s).has_value());
 }

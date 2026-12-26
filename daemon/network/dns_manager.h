@@ -15,8 +15,9 @@ public:
     ~DnsManager();
 
     static bool isSystemdResolvedAvailable();
+    static void recoverStaleBackup();
 
-    std::expected<void, QString> applyDns(int ifIndex, const QStringList& dnsServers);
+    std::expected<void, QString> applyDns(int ifIndex, const QStringList& dnsServers, bool allowIpv6 = true);
     std::expected<void, QString> restoreDns();
     void flushDnsCache();
 

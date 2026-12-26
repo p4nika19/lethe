@@ -51,4 +51,26 @@ TEST(QrCodec, EncodeWithLibqrencodeAndDecodeWithZxingRoundTrip) {
     ASSERT_TRUE(importedConf.has_value()) << importedConf.error().toStdString();
     EXPECT_EQ(importedConf->config.iface.obfuscation.h1, cfg.iface.obfuscation.h1);
     EXPECT_EQ(importedConf->config.peer.publicKey, cfg.peer.publicKey);
+
+    // 3. Transparent-background QR PNG (alpha=0 for white modules) must decode cleanly
+    QImage alphaQr = qrImg->convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < alphaQr.height(); ++y) {
+        auto* row = reinterpret_cast<QRgb*>(alphaQr.scanLine(y));
+        for (int x = 0; x < alphaQr.width(); ++x) {
+            if (qGray(row[x]) > 128) {
+                row[x] = qRgba(0, 0, 0, 0);
+            }
+        }
+    }
+    auto decodedAlpha = QrCodec::decode(alphaQr);
+    ASSERT_TRUE(decodedAlpha.has_value()) << decodedAlpha.error().toStdString();
+    EXPECT_EQ(*decodedAlpha, confText);
+
+    // 4. High-capacity payload (~2200 bytes) succeeds via automatic ECLEVEL_L fallback
+    const QString bigPayload(2200, u'A');
+    auto bigQr = QrCodec::encode(bigPayload, 4, 4);
+    ASSERT_TRUE(bigQr.has_value()) << bigQr.error().toStdString();
+    auto decodedBig = QrCodec::decode(*bigQr);
+    ASSERT_TRUE(decodedBig.has_value()) << decodedBig.error().toStdString();
+    EXPECT_EQ(*decodedBig, bigPayload);
 }

@@ -14,6 +14,7 @@ class ProfileListModel final : public QAbstractListModel {
     Q_PROPERTY(int totalCount READ totalCount NOTIFY countChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY filterChanged)
     Q_PROPERTY(bool favoritesOnly READ favoritesOnly WRITE setFavoritesOnly NOTIFY filterChanged)
+    Q_PROPERTY(bool sortByPing READ sortByPing WRITE setSortByPing NOTIFY sortByPingChanged)
 
 public:
     enum Roles {
@@ -46,8 +47,14 @@ public:
     QString searchQuery() const { return m_searchQuery; }
     void setSearchQuery(const QString& query);
 
+    bool filteringEnabled() const { return m_filteringEnabled; }
+    void setFilteringEnabled(bool enabled);
+
     bool favoritesOnly() const { return m_favoritesOnly; }
     void setFavoritesOnly(bool favOnly);
+
+    bool sortByPing() const { return m_sortByPing; }
+    void setSortByPing(bool enabled);
 
     void setActiveProfileId(const QString& id);
     void setSelectedProfileId(const QString& id);
@@ -56,14 +63,30 @@ public:
 signals:
     void countChanged();
     void filterChanged();
+    void sortByPingChanged();
 
 private slots:
     void rebuild();
     void onProfilePingChanged(const QString& id, int pingMs);
+    void onProfileTransferUpdated(const QString& id, quint64 rx, quint64 tx);
 
 private:
+    struct RowItem {
+        core::TunnelProfile profile;
+        QString endpoint;
+        QString versionTag;
+        QString assignedIp;
+        bool hasPsk = false;
+        bool hasHpk = false;
+        bool isValid = false;
+    };
+
+    int findRowById(const QString& id) const;
+    bool rowLessThan(const RowItem& a, const RowItem& b) const;
+
     core::ProfileManager* m_manager = nullptr;
-    QList<core::TunnelProfile> m_filtered;
+    QList<RowItem> m_rows;
+    bool m_filteringEnabled = true;
     QString m_searchQuery;
     bool m_favoritesOnly = false;
     bool m_sortByPing = false;
